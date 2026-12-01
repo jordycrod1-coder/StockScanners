@@ -2749,6 +2749,12 @@ def fetch_sector_grid_timeframe(ticker, period, interval, market_tz=SPOTLIGHT_MA
         data.columns = data.columns.get_level_values(0)
     data = data.rename(columns=str.title)
     data = daily_to_bars(data, interval)
+    return add_grid_indicators(data, market_tz)
+
+
+def add_grid_indicators(data, market_tz=SPOTLIGHT_MARKET_TZ):
+    """Indicators used by the Sector Indicator Grid (also used by the
+    per-sector Top 10 grids at the bottom of the page)."""
     if data.index.tz is None:
         data.index = data.index.tz_localize(market_tz)
     else:
@@ -2871,16 +2877,6 @@ def _short_name(ticker, n=28):
     return str(_name_map.get(ticker, ticker))[:n]
 
 
-def _wrap_name(ticker, width=16, lines=2):
-    """Company name wrapped onto at most 2 short lines so neighbouring labels don't collide."""
-    import textwrap
-    parts = textwrap.wrap(str(_name_map.get(ticker, ticker)), width) or [""]
-    if len(parts) > lines:
-        parts = parts[:lines]
-        parts[-1] = parts[-1][: width - 1] + "…"
-    return "\n".join(parts)
-
-
 def generate_top10_per_sector_notebook_card():
     """Same math and layout as the Sector_TOP10TICKER notebook:
     Today % = last daily change; Weekly % = last 7 calendar days;
@@ -2962,11 +2958,20 @@ def generate_top10_per_sector_notebook_card():
                         bottom=True)
 
 
+def _years_offset(period):
+    """'7y' -> DateOffset(years=7); '6mo' -> DateOffset(months=6)."""
+    n = int("".join(ch for ch in period if ch.isdigit()) or 1)
+    return pd.DateOffset(months=n) if period.endswith("mo") else pd.DateOffset(years=n)
+
+
 def generate_sector_5day_leader_cards():
     """One card per sector (same 11 sectors and order as the Sector Indicator
-    Grid): the 10 members with the largest % gain over the last
-    SECTOR_LEADER_DAYS trading days, highest to lowest, left to right."""
-    print(f"\nGenerating {SECTOR_LEADER_DAYS}-day Top {SECTOR_TOP_N} cards per sector...")
+    Grid). Each card is laid out like the Sector Indicator Grid: one column per
+    stock - the sector's 10 members with the largest % gain over the last
+    SECTOR_LEADER_DAYS trading days, highest to lowest, left to right - and the
+    same 12 rows (Price+Volume, MACD, RSI+Stochastic, MFI+CMF for Daily,
+    Weekly and Monthly), with the same indicators and history lengths."""
+    print(f"\nGenerating {SECTOR_LEADER_DAYS}-day Top {SECTOR_TOP_N} indicator grids per sector...")
     data = _leader_close
     if len(data) <= SECTOR_LEADER_DAYS:
         print("  Not enough constituent history - skipping.")
@@ -2975,35 +2980,83 @@ def generate_sector_5day_leader_cards():
     ret = ((data.iloc[-1] / data.iloc[-1 - SECTOR_LEADER_DAYS] - 1) * 100).dropna()
     window_txt = f"{start_dt:%b %-d} close → {end_dt:%b %-d, %Y} close"
 
-    for i, (etf, sector_name) in enumerate(sector_grid_order, start=1):
+    picks = {}
+    for etf, sector_name in sector_grid_order:
         members = [t for t in ret.index if _sector_map.get(t) == sector_name]
-        top = ret[members].sort_values(ascending=False).head(SECTOR_TOP_N)
-        title = f"{sector_name} ({etf}) · Top {SECTOR_TOP_N} by {SECTOR_LEADER_DAYS}-day % change"
-        fig_l, ax = plt.subplots(figsize=(16, 4.6))
-        if top.empty:
-            ax.axis("off")
-            ax.text(0.5, 0.5, f"No data for {sector_name}", ha="center", va="center", transform=ax.transAxes)
+        picks[etf] = ret[members].sort_values(ascending=False).head(SECTOR_TOP_N)
+    all_tickers = sorted({t for top in picks.values() for t in top.index})
+    if not all_tickers:
+        print("  No leaders found - skipping.")
+        return
+
+    # One batch download of DAILY bars covering the longest grid timeframe;
+    # weekly/monthly bars are built from it (see daily_to_bars).
+    longest = max((p for _, p, _ in SECTOR_GRID_TIMEFRAMES),
+                  key=lambda p: pd.Timestamp("2000-01-01") + _years_offset(p))
+    print(f"  Downloading {longest} of daily bars for {len(all_tickers)} leaders...")
+    raw = yf.download(all_tickers, period=longest, interval="1d", group_by="ticker",
+                      auto_adjust=True, progress=False, threads=True)
+
+    def daily_for(t):
+        if raw is None or raw.empty:
+            return None
+        if isinstance(raw.columns, pd.MultiIndex):
+            if t not in raw.columns.get_level_values(0):
+                return None
+            df = raw[t].copy()
         else:
-            x = np.arange(len(top))
-            colors = ["#2e9e5b" if v >= 0 else "#d0473f" for v in top.values]
-            ax.bar(x, top.values, width=0.6, color=colors)
-            ax.axhline(0, color="black", linewidth=0.8)
-            span = max(abs(float(top.max())), abs(float(top.min())), 1.0)
-            for xi, v in zip(x, top.values):
-                ax.text(xi, v + (span * 0.03 if v >= 0 else -span * 0.03), f"{v:+.2f}%",
-                        ha="center", va="bottom" if v >= 0 else "top", fontsize=10, fontweight="bold")
-            ax.set_xticks(x)
-            ax.set_xticklabels([f"{t}\n{_wrap_name(t)}" for t in top.index], fontsize=8.5)
-            lo = min(0.0, float(top.min())) - span * 0.12
-            hi = max(0.0, float(top.max())) + span * 0.15
-            ax.set_ylim(lo, hi)
-            ax.set_ylabel("% change")
-            ax.grid(axis="y", alpha=0.3)
-            ax.set_axisbelow(True)
-            for side in ("top", "right"):
-                ax.spines[side].set_visible(False)
-        ax.set_title(f"{title}   ({window_txt})", loc="left", fontweight="bold", fontsize=11)
+            df = raw.copy()
+        df = df.rename(columns=str.title).dropna(subset=["Close"])
+        return df if not df.empty else None
+
+    daily = {t: daily_for(t) for t in all_tickers}
+
+    def timeframe_df(t, period, interval):
+        d = daily.get(t)
+        if d is None:
+            return None
+        d = d[d.index >= d.index[-1] - _years_offset(period)]
+        bars = daily_to_bars(d, interval) if interval in ("1wk", "1mo") else d.copy()
+        if bars is None or len(bars) < 3:
+            return None
+        out = add_grid_indicators(bars.copy())
+        return out if not out.empty else None
+
+    n_tf = len(SECTOR_GRID_TIMEFRAMES)
+    for i, (etf, sector_name) in enumerate(sector_grid_order, start=1):
+        top = picks[etf]
+        title = f"{sector_name} ({etf}) · Top {SECTOR_TOP_N} by {SECTOR_LEADER_DAYS}-day % change · Daily / Weekly / Monthly"
+        if top.empty:
+            print(f"  {etf}: no members with data - skipping.")
+            continue
+        n_cols = len(top)
+        fig_l, axs = plt.subplots(
+            4 * n_tf, n_cols,
+            figsize=(SECTOR_GRID_COL_WIDTH_INCHES * n_cols, SECTOR_GRID_ROW_HEIGHT_INCHES * 4 * n_tf),
+            squeeze=False,
+        )
+        for t_i, (label, period, interval) in enumerate(SECTOR_GRID_TIMEFRAMES):
+            rows = [t_i * 4 + k for k in range(4)]
+            for j, (tkr, pct) in enumerate(top.items()):
+                df = timeframe_df(tkr, period, interval)
+                if df is None:
+                    for r in rows:
+                        axs[r, j].set_title(f"{tkr} — no data ({label})", fontsize=10)
+                        axs[r, j].axis("off")
+                    continue
+                df_plot = to_tz(df, SPOTLIGHT_DISPLAY_TZ)
+                head = f"#{j + 1} {tkr} — {_short_name(tkr, 24)} ({label}) [{SECTOR_LEADER_DAYS}D: {pct:+.2f}%]"
+                plot_price_volume_panel(axs[rows[0], j], df, interval, head, SPOTLIGHT_DISPLAY_TZ)
+                plot_macd_panel(axs[rows[1], j], df_plot, interval, f"{tkr} MACD ({label})", SPOTLIGHT_DISPLAY_TZ)
+                plot_osc_panel(axs[rows[2], j], df_plot, f"{tkr} RSI + Stochastic ({label})", SPOTLIGHT_DISPLAY_TZ)
+                plot_mfi_cmf_panel(axs[rows[3], j], df_plot, f"{tkr} MFI + CMF ({label})", SPOTLIGHT_DISPLAY_TZ)
+
+        fig_l.suptitle(f"{sector_name} ({etf}) — Top {SECTOR_TOP_N} by {SECTOR_LEADER_DAYS}-day % change "
+                       f"({window_txt}) — Daily / Weekly / Monthly",
+                       fontsize=16, fontweight="bold", y=1.002)
+        plt.tight_layout(rect=[0, 0, 1, 0.99])
         save_current_figure(fig_l, f"10_sector_leaders_{i:02d}_{etf.lower()}.png", title, bottom=True)
+        print(f"  {etf}: {', '.join(top.index)}")
 
 
 generate_top10_per_sector_notebook_card()

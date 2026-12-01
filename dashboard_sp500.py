@@ -59,6 +59,7 @@ warnings.filterwarnings("ignore")
 OUTPUT_DIR = os.environ.get("DASHBOARD_OUTPUT_DIR", "site")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 GENERATED_IMAGES = []  # [(filename, title), ...] in the order charts are saved
+BOTTOM_IMAGES = []  # same, but shown at the very bottom of the page (below Scanners)
 
 # GitHub Actions runners use UTC, so "server time" was 5 hours ahead of
 # Central. All human-facing timestamps now use US Central (America/Chicago
@@ -75,12 +76,13 @@ def fmt_central(dt):
     return dt.strftime("%b %-d, %Y %-I:%M %p %Z")
 
 
-def save_current_figure(fig_obj, filename, title):
-    """Save fig_obj to OUTPUT_DIR/filename, close it, and register it for index.html."""
+def save_current_figure(fig_obj, filename, title, bottom=False):
+    """Save fig_obj to OUTPUT_DIR/filename, close it, and register it for index.html.
+    bottom=True places the card at the very bottom of the page, below Scanners."""
     path = os.path.join(OUTPUT_DIR, filename)
     fig_obj.savefig(path, dpi=150, bbox_inches="tight", facecolor="white")
     plt.close(fig_obj)
-    GENERATED_IMAGES.append((filename, title))
+    (BOTTOM_IMAGES if bottom else GENERATED_IMAGES).append((filename, title))
 
 # ============================================================
 # SETTINGS
@@ -205,13 +207,41 @@ def calculate_cmf(df, period=20):
     return mfv.rolling(window=period).sum() / df["Volume"].rolling(window=period).sum()
 
 
+def daily_to_bars(df_daily, interval):
+    """Build weekly ('1wk') or monthly ('1mo') OHLCV bars from DAILY bars.
+
+    FIX (missing latest month): Yahoo's own '1mo' / '1wk' bars can lag or drop
+    the newest period around a month/week boundary (e.g. November missing on
+    Dec 1 even though the Nov 30 daily bar was in). Building them from the
+    daily bars guarantees the weekly/monthly charts always end on the same
+    last trading day as the daily charts, with no gap.
+    Bars are stamped the way Yahoo stamps them: weeks on Monday, months on the 1st.
+    The first bar is dropped because the download window can start mid-period.
+    """
+    if df_daily is None or df_daily.empty or interval not in ("1wk", "1mo"):
+        return df_daily
+    df = df_daily.dropna(subset=["Close"])
+    tz = df.index.tz
+    idx = df.index.tz_localize(None) if tz is not None else df.index
+    key = idx.to_period("W-SUN" if interval == "1wk" else "M")
+    agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    agg = {c: f for c, f in agg.items() if c in df.columns}
+    bars = df.groupby(key).agg(agg)
+    bars.index = bars.index.to_timestamp(how="start")
+    if tz is not None:
+        bars.index = bars.index.tz_localize(tz)
+    return bars.iloc[1:] if len(bars) > 1 else bars
+
+
 def clean_download(ticker, period, interval="1d"):
-    df = yf.download(ticker, period=period, interval=interval, auto_adjust=True, progress=False)
+    # Weekly/monthly bars are built from daily data (see daily_to_bars).
+    fetch_interval = "1d" if interval in ("1wk", "1mo") else interval
+    df = yf.download(ticker, period=period, interval=fetch_interval, auto_adjust=True, progress=False)
     if df is None or df.empty:
         return None
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-    return df
+    return daily_to_bars(df, interval)
 
 
 def pct_return(series, days):
@@ -275,7 +305,8 @@ def get_sp500_table():
 
 def get_constituent_sector_table():
     table = get_sp500_table()
-    return table[["Symbol", "GICS Sector"]].rename(columns={"Symbol": "Ticker", "GICS Sector": "Sector"})
+    cols = {"Symbol": "Ticker", "GICS Sector": "Sector", "Security": "Company"}
+    return table[[c for c in cols if c in table.columns]].rename(columns=cols)
 
 
 def get_sector_members(constituents_df, sector_name, available):
@@ -2495,12 +2526,15 @@ SPOTLIGHT_TIMEFRAMES = [
 
 
 def _download_ohlc_tz(ticker, period, interval, market_tz):
-    data = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=True)
+    # Weekly/monthly bars are built from daily data (see daily_to_bars).
+    fetch_interval = "1d" if interval in ("1wk", "1mo") else interval
+    data = yf.download(ticker, period=period, interval=fetch_interval, progress=False, auto_adjust=True)
     if data is None or data.empty:
         return None
     if isinstance(data.columns, pd.MultiIndex):
         data.columns = data.columns.get_level_values(0)
     data = data.rename(columns=str.title)
+    data = daily_to_bars(data, interval)
     if data.index.tz is None:
         data.index = data.index.tz_localize(market_tz)
     else:
@@ -2706,12 +2740,15 @@ SECTOR_GRID_ROW_HEIGHT_INCHES = 4.2
 
 
 def fetch_sector_grid_timeframe(ticker, period, interval, market_tz=SPOTLIGHT_MARKET_TZ):
-    data = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=True)
+    # Weekly/monthly bars are built from daily data (see daily_to_bars).
+    fetch_interval = "1d" if interval in ("1wk", "1mo") else interval
+    data = yf.download(ticker, period=period, interval=fetch_interval, progress=False, auto_adjust=True)
     if data is None or data.empty:
         return None
     if isinstance(data.columns, pd.MultiIndex):
         data.columns = data.columns.get_level_values(0)
     data = data.rename(columns=str.title)
+    data = daily_to_bars(data, interval)
     if data.index.tz is None:
         data.index = data.index.tz_localize(market_tz)
     else:
@@ -2724,7 +2761,15 @@ def fetch_sector_grid_timeframe(ticker, period, interval, market_tz=SPOTLIGHT_MA
     data = calculate_stochastic(data, k_period=14, d_period=3, smooth_k=3)
     data["MFI"] = calculate_mfi(data, period=14)
     data["CMF"] = calculate_cmf(data, period=20)
-    return data.dropna()
+    # Same fix as the SPY panels: keep every row with a Close (the newest bar
+    # can arrive with a blank Open/Volume for a while) and only trim the
+    # indicator warm-up rows at the start.
+    data = data.dropna(subset=["Close"])
+    warm = [data[c].first_valid_index() for c in ("MACD", "RSI", "%K", "MFI", "CMF") if c in data.columns]
+    warm = [w for w in warm if w is not None]
+    if warm:
+        data = data.loc[max(warm):]
+    return data
 
 
 def generate_sector_indicator_grid():
@@ -2794,9 +2839,175 @@ def generate_sector_indicator_grid():
     fig_s.suptitle("S&P 500 Sector Comparison — Daily / Weekly / Monthly", fontsize=16, fontweight="bold", y=1.002)
     plt.tight_layout(rect=[0, 0, 1, 0.99])
     save_current_figure(fig_s, "08_sector_indicator_grid.png", "Sector Indicator Grid (Daily/Weekly/Monthly)")
+    return sector_order
 
 
-generate_sector_indicator_grid()
+# Order of sectors in the grid (strongest week first); reused by the
+# Top 10 per-sector cards at the bottom of the page.
+sector_grid_order = generate_sector_indicator_grid() or list(SECTOR_ETFS.items())
+
+
+# ============================================================
+# SECTION: SECTOR LEADERS (shown at the VERY BOTTOM of the page,
+# below the Scanners section)
+#   1. "Top 10 Per Sector" card - ported from the standalone
+#      Sector_TOP10TICKER notebook (Today / Weekly 7D / Monthly 30D)
+#   2. 11 cards, one per sector: the 10 S&P 500 members with the largest
+#      % gain over the last 5 trading days, highest to lowest, left to right
+# Both reuse the constituent prices (close_wide) and sector table
+# (constituents_df) already downloaded above, so no extra downloads.
+# ============================================================
+
+SECTOR_TOP_N = 10
+SECTOR_LEADER_DAYS = 5  # trading days for the per-sector cards
+
+_name_map = (constituents_df.set_index("Ticker")["Company"].to_dict()
+             if "Company" in constituents_df.columns else {})
+_sector_map = constituents_df.set_index("Ticker")["Sector"].to_dict()
+_leader_close = close_wide.dropna(how="all").sort_index()
+
+
+def _short_name(ticker, n=28):
+    return str(_name_map.get(ticker, ticker))[:n]
+
+
+def _wrap_name(ticker, width=16, lines=2):
+    """Company name wrapped onto at most 2 short lines so neighbouring labels don't collide."""
+    import textwrap
+    parts = textwrap.wrap(str(_name_map.get(ticker, ticker)), width) or [""]
+    if len(parts) > lines:
+        parts = parts[:lines]
+        parts[-1] = parts[-1][: width - 1] + "…"
+    return "\n".join(parts)
+
+
+def generate_top10_per_sector_notebook_card():
+    """Same math and layout as the Sector_TOP10TICKER notebook:
+    Today % = last daily change; Weekly % = last 7 calendar days;
+    Monthly % = last 30 calendar days. Each panel shows a sector's top 10
+    for that period; the label shows the sum of those 10 returns (Σ).
+    Sectors are sorted by their Monthly Σ, strongest first."""
+    print("\nGenerating Top 10 Per Sector card (notebook port)...")
+    data = _leader_close
+    if len(data) < 2:
+        print("  Not enough constituent history - skipping.")
+        return
+
+    today_perf = data.pct_change().iloc[-1] * 100
+    d7 = data[data.index >= data.index[-1] - pd.Timedelta(days=6)]
+    weekly_perf = (d7.iloc[-1] / d7.iloc[0] - 1) * 100
+    d30 = data[data.index >= data.index[-1] - pd.Timedelta(days=30)]
+    monthly_perf = (d30.iloc[-1] / d30.iloc[0] - 1) * 100
+
+    def build_df(perf):
+        df = pd.DataFrame({"Ticker": perf.index, "Return": perf.values}).dropna()
+        df["Sector"] = df["Ticker"].map(_sector_map)
+        df["Company"] = df["Ticker"].map(lambda t: _name_map.get(t, t))
+        return df.dropna(subset=["Sector"])
+
+    dfs = {
+        "Today %": build_df(today_perf),
+        "Weekly % (7D)": build_df(weekly_perf),
+        "Monthly % (30D)": build_df(monthly_perf),
+    }
+    periods = list(dfs.keys())
+    scores = {p: dfs[p].groupby("Sector")["Return"].apply(lambda r: r.nlargest(SECTOR_TOP_N).sum())
+              for p in periods}
+    sectors = scores["Monthly % (30D)"].sort_values(ascending=False).index.tolist()
+    if not sectors:
+        print("  No sector data - skipping.")
+        return
+
+    # Notebook's fixed scales, widened automatically if a value falls outside
+    # them (e.g. negative returns in a down week) so no bar is cut off.
+    x_clean_max = {"Today %": 15, "Weekly % (7D)": 50, "Monthly % (30D)": 150}
+    LABEL_PAD = 0.12
+    n = len(sectors)
+    fig_n, axes = plt.subplots(n, 3, figsize=(28, 3.5 * n), constrained_layout=True, squeeze=False)
+
+    for row, sector in enumerate(sectors):
+        for col, period in enumerate(periods):
+            ax = axes[row, col]
+            subset = dfs[period][dfs[period]["Sector"] == sector].nlargest(SECTOR_TOP_N, "Return")
+            subset = subset.sort_values("Return", ascending=True)
+            labels = [f"{str(c)[:28]} – {t}" for c, t in zip(subset["Company"], subset["Ticker"])]
+            vals = subset["Return"].values
+
+            xmax = max(x_clean_max[period], float(np.nanmax(vals)) * 1.05 if len(vals) else 0)
+            xmin = min(0.0, float(np.nanmin(vals)) * 1.15 if len(vals) else 0)
+            x_right = xmax * (1 + LABEL_PAD)
+
+            bars = ax.barh(labels, vals, height=0.4)
+            for bar, val in zip(bars, vals):
+                if pd.notna(val):
+                    lx = max(bar.get_width(), 0) + xmax * 0.01
+                    ax.text(min(lx, x_right * 0.995), bar.get_y() + bar.get_height() / 2,
+                            f"{val:.2f}", va="center", ha="left", fontsize=8, clip_on=True)
+
+            ax.set_xlim(xmin, x_right)
+            ax.set_xticks([t for t in ax.get_xticks() if xmin <= t <= xmax])
+            ax.axvline(0, color="black", linewidth=0.8)
+            ax.set_xlabel("Return (%)", fontsize=8)
+            score = scores[period].get(sector, np.nan)
+            head = f"{period}\n" if row == 0 else ""
+            ax.set_title(f"{head}{sector}  [Σ={score:.1f}%]", fontsize=9,
+                         fontweight="bold" if row == 0 else "normal")
+            ax.tick_params(axis="y", labelsize=7)
+            ax.tick_params(axis="x", labelsize=7)
+
+    fig_n.suptitle("S&P 500 – Top 10 Per Sector  |  Sorted by Monthly Sector Strength",
+                   fontsize=14, fontweight="bold", y=1.01)
+    save_current_figure(fig_n, "09_top10_per_sector.png",
+                        f"Top 10 Per Sector (Today / Weekly 7D / Monthly 30D) · as of {data.index[-1]:%b %-d, %Y}",
+                        bottom=True)
+
+
+def generate_sector_5day_leader_cards():
+    """One card per sector (same 11 sectors and order as the Sector Indicator
+    Grid): the 10 members with the largest % gain over the last
+    SECTOR_LEADER_DAYS trading days, highest to lowest, left to right."""
+    print(f"\nGenerating {SECTOR_LEADER_DAYS}-day Top {SECTOR_TOP_N} cards per sector...")
+    data = _leader_close
+    if len(data) <= SECTOR_LEADER_DAYS:
+        print("  Not enough constituent history - skipping.")
+        return
+    end_dt, start_dt = data.index[-1], data.index[-1 - SECTOR_LEADER_DAYS]
+    ret = ((data.iloc[-1] / data.iloc[-1 - SECTOR_LEADER_DAYS] - 1) * 100).dropna()
+    window_txt = f"{start_dt:%b %-d} close → {end_dt:%b %-d, %Y} close"
+
+    for i, (etf, sector_name) in enumerate(sector_grid_order, start=1):
+        members = [t for t in ret.index if _sector_map.get(t) == sector_name]
+        top = ret[members].sort_values(ascending=False).head(SECTOR_TOP_N)
+        title = f"{sector_name} ({etf}) · Top {SECTOR_TOP_N} by {SECTOR_LEADER_DAYS}-day % change"
+        fig_l, ax = plt.subplots(figsize=(16, 4.6))
+        if top.empty:
+            ax.axis("off")
+            ax.text(0.5, 0.5, f"No data for {sector_name}", ha="center", va="center", transform=ax.transAxes)
+        else:
+            x = np.arange(len(top))
+            colors = ["#2e9e5b" if v >= 0 else "#d0473f" for v in top.values]
+            ax.bar(x, top.values, width=0.6, color=colors)
+            ax.axhline(0, color="black", linewidth=0.8)
+            span = max(abs(float(top.max())), abs(float(top.min())), 1.0)
+            for xi, v in zip(x, top.values):
+                ax.text(xi, v + (span * 0.03 if v >= 0 else -span * 0.03), f"{v:+.2f}%",
+                        ha="center", va="bottom" if v >= 0 else "top", fontsize=10, fontweight="bold")
+            ax.set_xticks(x)
+            ax.set_xticklabels([f"{t}\n{_wrap_name(t)}" for t in top.index], fontsize=8.5)
+            lo = min(0.0, float(top.min())) - span * 0.12
+            hi = max(0.0, float(top.max())) + span * 0.15
+            ax.set_ylim(lo, hi)
+            ax.set_ylabel("% change")
+            ax.grid(axis="y", alpha=0.3)
+            ax.set_axisbelow(True)
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+        ax.set_title(f"{title}   ({window_txt})", loc="left", fontweight="bold", fontsize=11)
+        save_current_figure(fig_l, f"10_sector_leaders_{i:02d}_{etf.lower()}.png", title, bottom=True)
+
+
+generate_top10_per_sector_notebook_card()
+generate_sector_5day_leader_cards()
 
 
 # ============================================================
@@ -2852,6 +3063,17 @@ if _scanner_sections:
     )
 print(f"Found {len(_scanner_sections)} scanner section(s)")
 
+# Cards that go below the Scanners section (Top 10 per sector + sector leaders)
+_bottom_html = ""
+if BOTTOM_IMAGES:
+    _bottom_html = '  <h1 class="section-title">Sector Leaders</h1>\n' + "\n".join(
+        f"""    <section class="card">
+      <h2>{_title}</h2>
+      <img src="{_filename}" alt="{_title}" loading="lazy">
+    </section>"""
+        for _filename, _title in BOTTOM_IMAGES
+    )
+
 _page_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -2889,6 +3111,7 @@ _page_html = f"""<!DOCTYPE html>
   <div class="meta">Updated {_generated_at}</div>
 {_cards_html}
 {_scanners_html}
+{_bottom_html}
 <script>
   // scanner reports report their own height so each section fits without inner scrollbars
   window.addEventListener("message", function (e) {{
@@ -2906,4 +3129,4 @@ _page_html = f"""<!DOCTYPE html>
 with open(os.path.join(OUTPUT_DIR, "index.html"), "w") as _f:
     _f.write(_page_html)
 
-print(f"\nWrote {len(GENERATED_IMAGES)} chart(s) + index.html to '{OUTPUT_DIR}/'")
+print(f"\nWrote {len(GENERATED_IMAGES) + len(BOTTOM_IMAGES)} chart(s) + index.html to '{OUTPUT_DIR}/'")

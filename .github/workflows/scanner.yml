@@ -213,7 +213,7 @@ jobs:
     needs: check
     if: needs.check.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90   # 11 per-sector indicator grids add several minutes
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

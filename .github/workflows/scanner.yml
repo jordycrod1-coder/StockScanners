@@ -31,10 +31,17 @@ on:
       timezone: 'America/New_York'
     - cron: '7 0-9 * * 2-6'        # hourly overnight, 12:07 AM - 9:07 AM ET (8:07 AM Central), Tue-Sat
       timezone: 'America/New_York'
+  # Also started by an outside timer (cron-job.org) through GitHub's API with
+  # auto=true, because GitHub runs only a few of the scheduled slots above and
+  # often hours late. auto=true runs behave exactly like scheduled ones.
   workflow_dispatch:
     inputs:
       force:
         description: 'Publish even if the latest session is not on Yahoo yet (uses whatever data is there)'
+        type: boolean
+        default: false
+      auto:
+        description: 'Timer run (leave unchecked when running by hand)'
         type: boolean
         default: false
 
@@ -89,6 +96,7 @@ jobs:
           LIVE_ASOF: ${{ steps.live.outputs.asof }}
           EVENT: ${{ github.event_name }}
           FORCE: ${{ inputs.force }}
+          AUTO: ${{ inputs.auto }}
           RUN_ID: ${{ github.run_id }}
           WORKFLOW: ${{ github.workflow }}
         run: |
@@ -105,7 +113,9 @@ jobs:
           ET = ZoneInfo("America/New_York")
           CT = ZoneInfo("America/Chicago")
           BUFFER = timedelta(minutes=int(os.environ.get("BUFFER_MIN", "30")))
-          SCHEDULED = os.environ.get("EVENT") == "schedule"
+          # Timer-started runs (auto=true) follow the same rules as scheduled ones.
+          SCHEDULED = (os.environ.get("EVENT") == "schedule"
+                       or os.environ.get("AUTO", "").lower() == "true")
           FORCE = os.environ.get("FORCE", "").lower() == "true"
           # Tickers that must show the session's bar before anything is built.
           # Same history lengths the scanners use, so this tests the same requests.

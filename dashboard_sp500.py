@@ -95,7 +95,10 @@ VIX3M_TICKER = "^VIX3M"
 MARKET_HISTORY = "3y"  # bumped from 2y: monthly RRG needs ~14 months of history
 # before its rolling(10)/rolling(4) windows even produce a first data point, so 2y
 # only left room for ~10 valid monthly RRG points instead of a full 12.
-CONSTITUENT_HISTORY = "1y"
+# FIX (breadth charts): was "1y". The breadth charts look back 252 trading
+# days, and a 200-day average / 52-week high needs ANOTHER 200-252 days before
+# that, so with 1 year of data most of each chart was fake zeros. 3y covers both.
+CONSTITUENT_HISTORY = "3y"
 
 SECTOR_ETFS = {
     "XLE": "Energy",
@@ -233,10 +236,46 @@ def daily_to_bars(df_daily, interval):
     return bars.iloc[1:] if len(bars) > 1 else bars
 
 
-def clean_download(ticker, period, interval="1d"):
+# FIX (indicator warm-up): MACD/RSI/Stochastic/MFI/CMF need earlier bars to
+# settle. Charts used to compute them only from the visible window, so the
+# left edge of every indicator chart was wrong (RSI starting at 0, MACD flat
+# at 0). Now indicator charts download this much EXTRA history, compute the
+# indicators on all of it, then trim back to the window shown.
+INDICATOR_WARMUP = {"1d": pd.DateOffset(years=1), "1wk": pd.DateOffset(years=2), "1mo": pd.DateOffset(years=8)}
+
+
+def period_offset(period):
+    """'7y' -> DateOffset(years=7); '6mo' -> DateOffset(months=6); '5d' -> days."""
+    n = int("".join(ch for ch in str(period) if ch.isdigit()) or 1)
+    if str(period).endswith("mo"):
+        return pd.DateOffset(months=n)
+    if str(period).endswith("d"):
+        return pd.DateOffset(days=n)
+    return pd.DateOffset(years=n)
+
+
+def warmup_start(period, interval):
+    """Start date covering the display period plus the indicator warm-up."""
+    return (pd.Timestamp.today().normalize() - period_offset(period)
+            - INDICATOR_WARMUP.get(interval, pd.DateOffset(years=1))).strftime("%Y-%m-%d")
+
+
+def trim_to_period(df, period):
+    """Keep only the display window (the warm-up rows were for the indicators)."""
+    if df is None or df.empty:
+        return df
+    cut = df.index.max() - period_offset(period)
+    return df[df.index >= cut]
+
+
+def clean_download(ticker, period, interval="1d", warmup=False):
     # Weekly/monthly bars are built from daily data (see daily_to_bars).
     fetch_interval = "1d" if interval in ("1wk", "1mo") else interval
-    df = yf.download(ticker, period=period, interval=fetch_interval, auto_adjust=True, progress=False)
+    if warmup:
+        df = yf.download(ticker, start=warmup_start(period, interval), interval=fetch_interval,
+                         auto_adjust=True, progress=False)
+    else:
+        df = yf.download(ticker, period=period, interval=fetch_interval, auto_adjust=True, progress=False)
     if df is None or df.empty:
         return None
     if isinstance(df.columns, pd.MultiIndex):
@@ -266,8 +305,19 @@ def slope_pct(series, lookback=10):
 
 
 def pct_above_ma(close_wide, window):
-    ma = close_wide.rolling(window).mean()
-    return (close_wide > ma).mean(axis=1) * 100
+    """% of stocks closing above their own N-day average.
+
+    FIX: stocks with no price that day, or without N days of history yet
+    (e.g. a recent S&P 500 addition), used to be counted as "below" and so
+    dragged the % down. They are now left out of both the count and the total.
+    Days where fewer than half the stocks have a valid reading show as a gap.
+    """
+    ma = close_wide.rolling(window, min_periods=window).mean()
+    valid = close_wide.notna() & ma.notna()
+    above = ((close_wide > ma) & valid).sum(axis=1)
+    n_valid = valid.sum(axis=1)
+    pct = above / n_valid.replace(0, np.nan) * 100
+    return pct.where(n_valid >= 0.5 * close_wide.shape[1])
 
 
 def classify_trend(close):
@@ -343,8 +393,7 @@ cross_asset_tickers = {
     "Gold": "GC=F",
     "HYG": "HYG",
     "LQD": "LQD",
-    "PutCall": "^CPC",  # CBOE equity put/call ratio — Yahoo's coverage of this can be
-    # spotty/delayed; code below tolerates it being unavailable without breaking anything.
+    # Put/Call ratio removed: Yahoo has no put/call data (^CPC always came back empty).
 }
 
 cross_asset = {}
@@ -362,6 +411,40 @@ def get_cross_close(name):
     return safe_last(df["Close"])
 
 
+# FIX (yield spread): Yahoo's ^IRX is the 13-week bill DISCOUNT rate, which
+# reads lower than the official 3-month yield, so 10Y-3M came out ~0.1 pt too
+# high. Use the U.S. Treasury's official daily par yield curve instead (the
+# same source the Fed / FRED use). Falls back to Yahoo only if Treasury's site
+# can't be reached, and says so on the dashboard.
+YIELD_SOURCE = "Yahoo (fallback)"
+
+
+def get_treasury_par_yields():
+    frames = []
+    this_year = pd.Timestamp.today().year
+    for yr in range(this_year - 3, this_year + 1):
+        url = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+               f"daily-treasury-rates.csv/{yr}/all?type=daily_treasury_yield_curve"
+               f"&field_tdr_date_value={yr}&page&_format=csv")
+        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        resp.raise_for_status()
+        frames.append(pd.read_csv(io.StringIO(resp.text)))
+    df = pd.concat(frames, ignore_index=True)
+    df["Date"] = pd.to_datetime(df["Date"], format="%m/%d/%Y")
+    return df.drop_duplicates("Date").set_index("Date").sort_index()
+
+
+try:
+    _tsy = get_treasury_par_yields()
+    _tsy = _tsy[_tsy.index <= DATA_AS_OF]
+    if {"3 Mo", "10 Yr"} <= set(_tsy.columns) and not _tsy.empty:
+        cross_asset["10Y"] = _tsy[["10 Yr"]].rename(columns={"10 Yr": "Close"}).dropna()
+        cross_asset["3M T-Bill"] = _tsy[["3 Mo"]].rename(columns={"3 Mo": "Close"}).dropna()
+        YIELD_SOURCE = f"U.S. Treasury, {_tsy.index.max():%b %-d}"
+        print(f"Treasury par yields loaded through {_tsy.index.max().date()}")
+except Exception as e:
+    print(f"Treasury yields unavailable, using Yahoo ^TNX/^IRX instead: {e}")
+
 last_10y_yield = get_cross_close("10Y")
 last_3m_yield = get_cross_close("3M T-Bill")
 if not np.isnan(last_10y_yield) and not np.isnan(last_3m_yield):
@@ -376,7 +459,6 @@ elif yield_curve_spread < 0:
 else:
     yield_curve_status = "Normal"
 
-last_putcall = get_cross_close("PutCall")
 
 # ============================================================
 # STYLE / SIZE ROTATION (Growth vs Value, Small vs Large Cap)
@@ -434,6 +516,8 @@ print(f"Downloading {len(all_tickers)} S&P 500 constituent histories...")
 BATCH_SIZE = 75
 close_frames = []
 volume_frames = []
+high_frames = []
+low_frames = []
 
 for start in range(0, len(all_tickers), BATCH_SIZE):
     batch = all_tickers[start : start + BATCH_SIZE]
@@ -457,6 +541,8 @@ for start in range(0, len(all_tickers), BATCH_SIZE):
                 try:
                     close_frames.append(batch_data[ticker]["Close"].rename(ticker))
                     volume_frames.append(batch_data[ticker]["Volume"].rename(ticker))
+                    high_frames.append(batch_data[ticker]["High"].rename(ticker))
+                    low_frames.append(batch_data[ticker]["Low"].rename(ticker))
                 except Exception:
                     continue
         else:
@@ -464,6 +550,8 @@ for start in range(0, len(all_tickers), BATCH_SIZE):
                 ticker = batch[0]
                 close_frames.append(batch_data["Close"].rename(ticker))
                 volume_frames.append(batch_data["Volume"].rename(ticker))
+                high_frames.append(batch_data["High"].rename(ticker))
+                low_frames.append(batch_data["Low"].rename(ticker))
     except Exception as e:
         print(f"  Batch failed: {e}")
 
@@ -474,6 +562,10 @@ close_wide = pd.concat(close_frames, axis=1)
 volume_wide = pd.concat(volume_frames, axis=1)
 close_wide = close_wide.loc[:, ~close_wide.columns.duplicated()].sort_index()
 volume_wide = volume_wide.loc[:, ~volume_wide.columns.duplicated()].sort_index()
+high_wide = pd.concat(high_frames, axis=1)
+low_wide = pd.concat(low_frames, axis=1)
+high_wide = high_wide.loc[:, ~high_wide.columns.duplicated()].sort_index()
+low_wide = low_wide.loc[:, ~low_wide.columns.duplicated()].sort_index()
 
 print(f"Usable constituent price series: {close_wide.shape[1]} / {len(all_tickers)}")
 
@@ -544,10 +636,14 @@ latest_mcclellan = safe_last(mcclellan_osc)
 # NEW 52-WEEK HIGHS / LOWS
 # ============================================================
 
-rolling_max = close_wide.rolling(252, min_periods=100).max()
-rolling_min = close_wide.rolling(252, min_periods=100).min()
-new_highs = (close_wide >= rolling_max).sum(axis=1).tail(BREADTH_LOOKBACK_DAYS)
-new_lows = (close_wide <= rolling_min).sum(axis=1).tail(BREADTH_LOOKBACK_DAYS)
+# FIX: uses each day's intraday High/Low against the prior 52 weeks (252
+# trading days) of intraday highs/lows, the way published new-high/new-low
+# counts work. A stock needs a full 252 days of history to count (it used to
+# count after just 100 days, which made early points not true 52-week highs).
+rolling_max = high_wide.rolling(252, min_periods=252).max()
+rolling_min = low_wide.rolling(252, min_periods=252).min()
+new_highs = ((high_wide >= rolling_max) & rolling_max.notna()).sum(axis=1).tail(BREADTH_LOOKBACK_DAYS)
+new_lows = ((low_wide <= rolling_min) & rolling_min.notna()).sum(axis=1).tail(BREADTH_LOOKBACK_DAYS)
 
 # ============================================================
 # UP / DOWN VOLUME
@@ -1129,11 +1225,11 @@ ax_macro = fig_ds.add_subplot(gs_ds[2, 2])
 yc_line = (
     f"10Y-3M Spread: {yield_curve_spread:+.2f} pts" if not np.isnan(yield_curve_spread) else "10Y-3M Spread: N/A"
 )
-pc_line = f"Put/Call: {last_putcall:.2f}" if not np.isnan(last_putcall) else "Put/Call: N/A"
+src_line = f"Source: {YIELD_SOURCE}"
 draw_status_card(
     ax_macro, "MACRO / RISK", macro_status,
     yield_curve_status,
-    [yc_line, pc_line],
+    [yc_line, src_line],
 )
 
 ax_rot = fig_ds.add_subplot(gs_ds[2, 3])
@@ -1323,7 +1419,7 @@ SPY_PANEL_BAR_WIDTH_MAP = {"1d": 0.6, "1wk": 5, "1mo": 20}
 
 
 def fetch_spy_panel_data(period, interval):
-    df = clean_download(MARKET_TICKER, period, interval=interval)
+    df = clean_download(MARKET_TICKER, period, interval=interval, warmup=True)
     if df is None or df.empty:
         return None
     df = df.copy()
@@ -1340,11 +1436,8 @@ def fetch_spy_panel_data(period, interval):
     # 15 daily charts too. Now: keep every row that has a Close, and only
     # trim the indicator warm-up rows at the START of the series.
     df = df.dropna(subset=["Close"])
-    warm = [df[c].first_valid_index() for c in ("MACD", "RSI", "%K", "MFI", "CMF")]
-    warm = [w for w in warm if w is not None]
-    if warm:
-        df = df.loc[max(warm):]
-    return df
+    # Indicators were computed on the extra warm-up history; show only the window.
+    return trim_to_period(df, period)
 
 
 # Monthly and Weekly only need their own SPY fetch; Daily reuses this too,
@@ -1528,7 +1621,7 @@ for window in [20, 50, 200]:
     ax_b20.plot(breadth[window].index, breadth[window].values, label=f">{window}D MA")
 ax_b20.axhline(50, linestyle=":", alpha=0.6)
 ax_b20.set_ylim(0, 100)
-ax_b20.set_title("Market Breadth — % Above MA", fontweight="bold", loc="left")
+ax_b20.set_title("Market Breadth — % of S&P 500 Members Above MA", fontweight="bold", loc="left")
 ax_b20.legend(fontsize=7.5, ncol=3, loc="upper left")
 ax_b20.grid(alpha=0.3)
 
@@ -1536,14 +1629,14 @@ ax_b20.grid(alpha=0.3)
 ax_ad = add_stack_ax(16)
 ax_ad.plot(ad_line.index, ad_line.values, linewidth=1.5)
 ax_ad.axhline(0, linewidth=0.7, alpha=0.5)
-ax_ad.set_title(f"A/D Line | Adv {latest_adv} / Dec {latest_dec}", fontweight="bold", loc="left")
+ax_ad.set_title(f"A/D Line (S&P 500 members) | Adv {latest_adv} / Dec {latest_dec}", fontweight="bold", loc="left")
 ax_ad.grid(alpha=0.3)
 
 # --- 17. New Highs vs New Lows ---
 ax_hl = add_stack_ax(17)
 ax_hl.plot(new_highs.index, new_highs.values, label="New Highs")
 ax_hl.plot(new_lows.index, new_lows.values, label="New Lows")
-ax_hl.set_title(f"52-Wk Highs vs Lows — {latest_highs}H / {latest_lows}L", fontweight="bold", loc="left")
+ax_hl.set_title(f"52-Wk Highs vs Lows (S&P 500 members, intraday) — {latest_highs}H / {latest_lows}L", fontweight="bold", loc="left")
 ax_hl.legend(fontsize=7.5, ncol=2, loc="upper left")
 ax_hl.grid(alpha=0.3)
 
@@ -1554,7 +1647,7 @@ ax_vol.plot(vol_plot.index, vol_plot.values, linewidth=1.5)
 ax_vol.axhline(50, linestyle=":", alpha=0.6)
 ax_vol.axhline(70, linestyle="--", alpha=0.4)
 ax_vol.set_ylim(0, 100)
-ax_vol.set_title(f"Up-Volume Share — {latest_upvol_pct:.0f}%", fontweight="bold", loc="left")
+ax_vol.set_title(f"Up-Volume Share (S&P 500 members) — {latest_upvol_pct:.0f}%", fontweight="bold", loc="left")
 ax_vol.grid(alpha=0.3)
 
 # --- 19. Growth vs Value ---
@@ -1600,7 +1693,7 @@ ax_trin = add_stack_ax(21)
 ax_trin.plot(trin_plot.index, trin_plot.values, linewidth=1.4, color="#6A0DAD")
 ax_trin.axhline(1, linestyle=":", alpha=0.6, color="black")
 ax_trin.set_yscale("log")
-ax_trin.set_title(f"Arms Index (TRIN) — {latest_trin:.2f}", fontweight="bold", loc="left")
+ax_trin.set_title(f"Arms Index (TRIN, S&P 500 members — not the NYSE TRIN) — {latest_trin:.2f}", fontweight="bold", loc="left")
 ax_trin.grid(alpha=0.3)
 
 # --- 22. McClellan Summation Index ---
@@ -1616,7 +1709,7 @@ ax_summ.fill_between(
     mcclellan_summation_plot.index, mcclellan_summation_plot.values, 0, color=summ_color, alpha=0.15
 )
 ax_summ.set_title(
-    "McClellan Summation Index (relative — see note in code)", fontweight="bold", loc="left"
+    "McClellan Summation Index (S&P 500 members, relative level)", fontweight="bold", loc="left"
 )
 ax_summ.grid(alpha=0.3)
 
@@ -1625,7 +1718,7 @@ ax_mcc = add_stack_ax(23)
 mc_colors = ["#1a7a1a" if v >= 0 else "#b02020" for v in mcclellan_osc_plot.values]
 ax_mcc.bar(mcclellan_osc_plot.index, mcclellan_osc_plot.values, color=mc_colors, width=1.0)
 ax_mcc.axhline(0, linewidth=0.8, color="black")
-ax_mcc.set_title(f"McClellan Oscillator — {latest_mcclellan:+.0f}", fontweight="bold", loc="left")
+ax_mcc.set_title(f"McClellan Oscillator (S&P 500 members — not the NYSE figure) — {latest_mcclellan:+.0f}", fontweight="bold", loc="left")
 ax_mcc.grid(alpha=0.3)
 
 # Lock the whole merged Daily group (4 new + 11 original = 15 panels) to the
@@ -1680,7 +1773,7 @@ risk_lines = [
         if not np.isnan(yield_curve_spread)
         else "10Y-3M Yield Curve: N/A"
     ),
-    (f"Put/Call Ratio: {last_putcall:.2f}" if not np.isnan(last_putcall) else "Put/Call Ratio: N/A"),
+    f"Yields: {YIELD_SOURCE}",
 ]
 ax_risk.axis("off")
 ax_risk.set_title("Trend / Risk Context", fontweight="bold")
@@ -2045,13 +2138,12 @@ row21_gs = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=gs[31, :], width_
 # --- Left: 8 cross-asset daily trend charts, stacked vertically (one per
 # row) instead of a cramped 2x4 grid — full width per chart, shared x-axis,
 # date labels only on the bottom chart. ---
-cross_chart_gs = gridspec.GridSpecFromSubplotSpec(8, 1, subplot_spec=row21_gs[0, 0], hspace=0.75)
+cross_chart_gs = gridspec.GridSpecFromSubplotSpec(7, 1, subplot_spec=row21_gs[0, 0], hspace=0.75)
 
-CROSS_ASSET_ORDER = ["10Y", "3M T-Bill", "DXY", "Oil", "Gold", "HYG", "LQD", "PutCall"]
+CROSS_ASSET_ORDER = ["10Y", "3M T-Bill", "DXY", "Oil", "Gold", "HYG", "LQD"]
 CROSS_ASSET_VALUE_FMT = {
     "10Y": "{:.2f}",
     "3M T-Bill": "{:.2f}",
-    "PutCall": "{:.2f}",
 }
 spy_overlay = spy["Close"].tail(TIMESERIES_LOOKBACK_DAYS)
 
@@ -2394,7 +2486,7 @@ def plot_sector_strength_chart(rule, lookback_offset, label_func, is_current_par
                          label=f"{etf} · {sector_name}", edgecolor="white", linewidth=0.3, zorder=3)
         for rect, v in zip(bars, vals):
             if not np.isnan(v):
-                ax_p.annotate(f"{abs(v):.0f}%", (rect.get_x() + rect.get_width() / 2, v),
+                ax_p.annotate(f"{(v if round(v, 1) != 0 else 0.0):+.1f}%", (rect.get_x() + rect.get_width() / 2, v),
                               textcoords="offset points", xytext=(0, 2 if v >= 0 else -10),
                               ha="center", va="bottom" if v >= 0 else "top",
                               fontsize=bar_label_fontsize, fontweight="bold", rotation=0, zorder=6)
@@ -2404,7 +2496,7 @@ def plot_sector_strength_chart(rule, lookback_offset, label_func, is_current_par
               zorder=5, label=f"{MARKET_TICKER} · S&P 500 (benchmark)")
     for xi, yi in zip(x, spy_vals):
         if not np.isnan(yi):
-            ax_p.annotate(f"{yi:+.0f}%", (xi, yi), textcoords="offset points",
+            ax_p.annotate(f"{(yi if round(yi, 1) != 0 else 0.0):+.1f}%", (xi, yi), textcoords="offset points",
                           xytext=(0, 14 if yi >= 0 else -20), ha="center",
                           fontsize=9, fontweight="bold", color="black", zorder=7)
 
@@ -2525,10 +2617,14 @@ SPOTLIGHT_TIMEFRAMES = [
 ]
 
 
-def _download_ohlc_tz(ticker, period, interval, market_tz):
+def _download_ohlc_tz(ticker, period, interval, market_tz, warmup=False):
     # Weekly/monthly bars are built from daily data (see daily_to_bars).
     fetch_interval = "1d" if interval in ("1wk", "1mo") else interval
-    data = yf.download(ticker, period=period, interval=fetch_interval, progress=False, auto_adjust=True)
+    if warmup and period != "max":
+        data = yf.download(ticker, start=warmup_start(period, interval), interval=fetch_interval,
+                           progress=False, auto_adjust=True)
+    else:
+        data = yf.download(ticker, period=period, interval=fetch_interval, progress=False, auto_adjust=True)
     if data is None or data.empty:
         return None
     if isinstance(data.columns, pd.MultiIndex):
@@ -2545,7 +2641,7 @@ def _download_ohlc_tz(ticker, period, interval, market_tz):
 
 
 def fetch_ticker_timeframe(ticker, period, interval, min_rows=2, market_tz=SPOTLIGHT_MARKET_TZ):
-    data = _download_ohlc_tz(ticker, period, interval, market_tz)
+    data = _download_ohlc_tz(ticker, period, interval, market_tz, warmup=True)
 
     # A fixed lookback (e.g. '6y' monthly) can come back too thin for a ticker
     # with a shorter actual trading history (a recent IPO/spinoff) — retry with
@@ -2569,6 +2665,8 @@ def fetch_ticker_timeframe(ticker, period, interval, min_rows=2, market_tz=SPOTL
     # Only require a valid Close — dropping every row until ALL indicators are
     # warmed up (CMF needs 20 bars) can wipe out a short-history ticker entirely.
     data = data.dropna(subset=["Close"])
+    if period != "max":
+        data = trim_to_period(data, period)  # indicators used the warm-up history
     if len(data) < min_rows:
         return None
     return data
@@ -2742,17 +2840,18 @@ SECTOR_GRID_ROW_HEIGHT_INCHES = 4.2
 def fetch_sector_grid_timeframe(ticker, period, interval, market_tz=SPOTLIGHT_MARKET_TZ):
     # Weekly/monthly bars are built from daily data (see daily_to_bars).
     fetch_interval = "1d" if interval in ("1wk", "1mo") else interval
-    data = yf.download(ticker, period=period, interval=fetch_interval, progress=False, auto_adjust=True)
+    data = yf.download(ticker, start=warmup_start(period, interval), interval=fetch_interval,
+                       progress=False, auto_adjust=True)
     if data is None or data.empty:
         return None
     if isinstance(data.columns, pd.MultiIndex):
         data.columns = data.columns.get_level_values(0)
     data = data.rename(columns=str.title)
     data = daily_to_bars(data, interval)
-    return add_grid_indicators(data, market_tz)
+    return add_grid_indicators(data, market_tz, period=period)
 
 
-def add_grid_indicators(data, market_tz=SPOTLIGHT_MARKET_TZ):
+def add_grid_indicators(data, market_tz=SPOTLIGHT_MARKET_TZ, period=None):
     """Indicators used by the Sector Indicator Grid (also used by the
     per-sector Top 10 grids at the bottom of the page)."""
     if data.index.tz is None:
@@ -2771,6 +2870,9 @@ def add_grid_indicators(data, market_tz=SPOTLIGHT_MARKET_TZ):
     # can arrive with a blank Open/Volume for a while) and only trim the
     # indicator warm-up rows at the start.
     data = data.dropna(subset=["Close"])
+    if period is not None:
+        # Indicators used the extra warm-up history; show only the window.
+        return trim_to_period(data, period)
     warm = [data[c].first_valid_index() for c in ("MACD", "RSI", "%K", "MFI", "CMF") if c in data.columns]
     warm = [w for w in warm if w is not None]
     if warm:
@@ -2874,7 +2976,9 @@ _leader_close = close_wide.dropna(how="all").sort_index()
 
 
 def _short_name(ticker, n=28):
-    return str(_name_map.get(ticker, ticker))[:n]
+    """Company name shortened at a word boundary (never mid-word or mid-bracket)."""
+    import textwrap
+    return textwrap.shorten(str(_name_map.get(ticker, ticker)), width=n, placeholder="…")
 
 
 def generate_top10_per_sector_notebook_card():
@@ -2926,7 +3030,7 @@ def generate_top10_per_sector_notebook_card():
             ax = axes[row, col]
             subset = dfs[period][dfs[period]["Sector"] == sector].nlargest(SECTOR_TOP_N, "Return")
             subset = subset.sort_values("Return", ascending=True)
-            labels = [f"{str(c)[:28]} – {t}" for c, t in zip(subset["Company"], subset["Ticker"])]
+            labels = [f"{_short_name(t, 28)} – {t}" for t in subset["Ticker"]]
             vals = subset["Return"].values
 
             xmax = max(x_clean_max[period], float(np.nanmax(vals)) * 1.05 if len(vals) else 0)
@@ -2958,12 +3062,6 @@ def generate_top10_per_sector_notebook_card():
                         bottom=True)
 
 
-def _years_offset(period):
-    """'7y' -> DateOffset(years=7); '6mo' -> DateOffset(months=6)."""
-    n = int("".join(ch for ch in period if ch.isdigit()) or 1)
-    return pd.DateOffset(months=n) if period.endswith("mo") else pd.DateOffset(years=n)
-
-
 def generate_sector_5day_leader_cards():
     """One card per sector (same 11 sectors and order as the Sector Indicator
     Grid). Each card is laid out like the Sector Indicator Grid: one column per
@@ -2991,10 +3089,11 @@ def generate_sector_5day_leader_cards():
 
     # One batch download of DAILY bars covering the longest grid timeframe;
     # weekly/monthly bars are built from it (see daily_to_bars).
-    longest = max((p for _, p, _ in SECTOR_GRID_TIMEFRAMES),
-                  key=lambda p: pd.Timestamp("2000-01-01") + _years_offset(p))
-    print(f"  Downloading {longest} of daily bars for {len(all_tickers)} leaders...")
-    raw = yf.download(all_tickers, period=longest, interval="1d", group_by="ticker",
+    starts = [warmup_start(p, i) for _, p, i in SECTOR_GRID_TIMEFRAMES]
+    earliest = min(starts)
+    print(f"  Downloading daily bars since {earliest} (display window + indicator warm-up) "
+          f"for {len(all_tickers)} leaders...")
+    raw = yf.download(all_tickers, start=earliest, interval="1d", group_by="ticker",
                       auto_adjust=True, progress=False, threads=True)
 
     def daily_for(t):
@@ -3015,11 +3114,12 @@ def generate_sector_5day_leader_cards():
         d = daily.get(t)
         if d is None:
             return None
-        d = d[d.index >= d.index[-1] - _years_offset(period)]
+        d = d[d.index >= d.index[-1] - period_offset(period)
+              - INDICATOR_WARMUP.get(interval, pd.DateOffset(years=1))]
         bars = daily_to_bars(d, interval) if interval in ("1wk", "1mo") else d.copy()
         if bars is None or len(bars) < 3:
             return None
-        out = add_grid_indicators(bars.copy())
+        out = add_grid_indicators(bars.copy(), period=period)
         return out if not out.empty else None
 
     n_tf = len(SECTOR_GRID_TIMEFRAMES)

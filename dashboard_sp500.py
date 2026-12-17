@@ -2975,6 +2975,28 @@ _sector_map = constituents_df.set_index("Ticker")["Sector"].to_dict()
 _leader_close = close_wide.dropna(how="all").sort_index()
 
 
+def trading_day_return(data, n_days):
+    """% change from the close n TRADING days ago to the latest close.
+
+    FIX: the notebook card's "Weekly" column used the last 7 CALENDAR days and
+    took the first day inside that window as its starting price, so it really
+    measured only 4 trading days (e.g. Dec 10 close -> Dec 16 close), and the
+    count changed with weekends/holidays. Counting trading days fixes that, and
+    both Sector Leaders views now use this same function.
+    """
+    return (data.iloc[-1] / data.iloc[-1 - n_days] - 1) * 100
+
+
+def top_n_in_sector(returns, sector_name, n=None):
+    """A sector's top-n members by return, highest first. Ties are broken by
+    ticker so every view that uses this ranks stocks in exactly the same order."""
+    n = n or SECTOR_TOP_N
+    r = returns.dropna()
+    r = r[[t for t in r.index if _sector_map.get(t) == sector_name]]
+    order = sorted(r.index, key=lambda t: (-r[t], t))[:n]
+    return r[order]
+
+
 def _short_name(ticker, n=28):
     """Company name shortened at a word boundary (never mid-word or mid-bracket)."""
     import textwrap
@@ -2982,9 +3004,10 @@ def _short_name(ticker, n=28):
 
 
 def generate_top10_per_sector_notebook_card():
-    """Same math and layout as the Sector_TOP10TICKER notebook:
-    Today % = last daily change; Weekly % = last 7 calendar days;
-    Monthly % = last 30 calendar days. Each panel shows a sector's top 10
+    """Layout of the Sector_TOP10TICKER notebook:
+    Today % = last daily change; Weekly % = last SECTOR_LEADER_DAYS (5)
+    trading days, the same window and ranking as the per-sector indicator
+    cards below it; Monthly % = last 30 calendar days. Each panel shows a sector's top 10
     for that period; the label shows the sum of those 10 returns (Σ).
     Sectors are sorted by their Monthly Σ, strongest first."""
     print("\nGenerating Top 10 Per Sector card (notebook port)...")
@@ -2993,25 +3016,20 @@ def generate_top10_per_sector_notebook_card():
         print("  Not enough constituent history - skipping.")
         return
 
-    today_perf = data.pct_change().iloc[-1] * 100
-    d7 = data[data.index >= data.index[-1] - pd.Timedelta(days=6)]
-    weekly_perf = (d7.iloc[-1] / d7.iloc[0] - 1) * 100
+    today_perf = trading_day_return(data, 1)
+    weekly_perf = trading_day_return(data, SECTOR_LEADER_DAYS)
     d30 = data[data.index >= data.index[-1] - pd.Timedelta(days=30)]
     monthly_perf = (d30.iloc[-1] / d30.iloc[0] - 1) * 100
 
-    def build_df(perf):
-        df = pd.DataFrame({"Ticker": perf.index, "Return": perf.values}).dropna()
-        df["Sector"] = df["Ticker"].map(_sector_map)
-        df["Company"] = df["Ticker"].map(lambda t: _name_map.get(t, t))
-        return df.dropna(subset=["Sector"])
-
-    dfs = {
-        "Today %": build_df(today_perf),
-        "Weekly % (7D)": build_df(weekly_perf),
-        "Monthly % (30D)": build_df(monthly_perf),
+    WEEKLY_LABEL = f"Weekly % ({SECTOR_LEADER_DAYS} trading days)"
+    perfs = {
+        "Today %": today_perf,
+        WEEKLY_LABEL: weekly_perf,
+        "Monthly % (30D)": monthly_perf,
     }
-    periods = list(dfs.keys())
-    scores = {p: dfs[p].groupby("Sector")["Return"].apply(lambda r: r.nlargest(SECTOR_TOP_N).sum())
+    periods = list(perfs.keys())
+    all_sectors = sorted({_sector_map[t] for t in data.columns if t in _sector_map})
+    scores = {p: pd.Series({sec: top_n_in_sector(perfs[p], sec).sum() for sec in all_sectors})
               for p in periods}
     sectors = scores["Monthly % (30D)"].sort_values(ascending=False).index.tolist()
     if not sectors:
@@ -3020,7 +3038,7 @@ def generate_top10_per_sector_notebook_card():
 
     # Notebook's fixed scales, widened automatically if a value falls outside
     # them (e.g. negative returns in a down week) so no bar is cut off.
-    x_clean_max = {"Today %": 15, "Weekly % (7D)": 50, "Monthly % (30D)": 150}
+    x_clean_max = {"Today %": 15, WEEKLY_LABEL: 50, "Monthly % (30D)": 150}
     LABEL_PAD = 0.12
     n = len(sectors)
     fig_n, axes = plt.subplots(n, 3, figsize=(28, 3.5 * n), constrained_layout=True, squeeze=False)
@@ -3028,10 +3046,9 @@ def generate_top10_per_sector_notebook_card():
     for row, sector in enumerate(sectors):
         for col, period in enumerate(periods):
             ax = axes[row, col]
-            subset = dfs[period][dfs[period]["Sector"] == sector].nlargest(SECTOR_TOP_N, "Return")
-            subset = subset.sort_values("Return", ascending=True)
-            labels = [f"{_short_name(t, 28)} – {t}" for t in subset["Ticker"]]
-            vals = subset["Return"].values
+            top = top_n_in_sector(perfs[period], sector)[::-1]  # highest at the top of the bars
+            labels = [f"{_short_name(t, 28)} – {t}" for t in top.index]
+            vals = top.values
 
             xmax = max(x_clean_max[period], float(np.nanmax(vals)) * 1.05 if len(vals) else 0)
             xmin = min(0.0, float(np.nanmin(vals)) * 1.15 if len(vals) else 0)
@@ -3075,13 +3092,12 @@ def generate_sector_5day_leader_cards():
         print("  Not enough constituent history - skipping.")
         return
     end_dt, start_dt = data.index[-1], data.index[-1 - SECTOR_LEADER_DAYS]
-    ret = ((data.iloc[-1] / data.iloc[-1 - SECTOR_LEADER_DAYS] - 1) * 100).dropna()
+    ret = trading_day_return(data, SECTOR_LEADER_DAYS).dropna()
     window_txt = f"{start_dt:%b %-d} close → {end_dt:%b %-d, %Y} close"
 
     picks = {}
     for etf, sector_name in sector_grid_order:
-        members = [t for t in ret.index if _sector_map.get(t) == sector_name]
-        picks[etf] = ret[members].sort_values(ascending=False).head(SECTOR_TOP_N)
+        picks[etf] = top_n_in_sector(ret, sector_name)  # same ranking as the notebook card's Weekly column
     all_tickers = sorted({t for top in picks.values() for t in top.index})
     if not all_tickers:
         print("  No leaders found - skipping.")

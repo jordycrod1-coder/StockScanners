@@ -46,6 +46,8 @@ import pytz
 import requests
 import yfinance as yf
 
+import ticker_marks
+
 warnings.filterwarnings("ignore")
 
 # ============================================================
@@ -3047,7 +3049,8 @@ def generate_top10_per_sector_notebook_card():
         for col, period in enumerate(periods):
             ax = axes[row, col]
             top = top_n_in_sector(perfs[period], sector)[::-1]  # highest at the top of the bars
-            labels = [f"{_short_name(t, 28)} – {t}" for t in top.index]
+            labels = [(f"{MARK_PREFIX[t]} " if MARK_PREFIX.get(t) else "") + f"{_short_name(t, 28)} – {t}"
+                      for t in top.index]
             vals = top.values
 
             xmax = max(x_clean_max[period], float(np.nanmax(vals)) * 1.05 if len(vals) else 0)
@@ -3161,7 +3164,13 @@ def generate_sector_5day_leader_cards():
                         axs[r, j].axis("off")
                     continue
                 df_plot = to_tz(df, SPOTLIGHT_DISPLAY_TZ)
-                head = f"#{j + 1} {tkr} — {_short_name(tkr, 24)} ({label}) [{SECTOR_LEADER_DAYS}D: {pct:+.2f}%]"
+                mk = MARK_PREFIX.get(tkr, "")
+                head = (f"#{j + 1} {tkr}{(' ' + mk) if mk else ''} — {_short_name(tkr, 24)} ({label}) "
+                        f"[{SECTOR_LEADER_DAYS}D: {pct:+.2f}%]")
+                if t_i == 0:
+                    extra = ticker_marks.detail_lines(tkr, MANUAL_MARKS, FUNDAMENTALS, HEADLINES, width=62)
+                    if extra:
+                        head += "\n" + "\n".join(extra)
                 plot_price_volume_panel(axs[rows[0], j], df, interval, head, SPOTLIGHT_DISPLAY_TZ)
                 plot_macd_panel(axs[rows[1], j], df_plot, interval, f"{tkr} MACD ({label})", SPOTLIGHT_DISPLAY_TZ)
                 plot_osc_panel(axs[rows[2], j], df_plot, f"{tkr} RSI + Stochastic ({label})", SPOTLIGHT_DISPLAY_TZ)
@@ -3174,6 +3183,30 @@ def generate_sector_5day_leader_cards():
         save_current_figure(fig_l, f"10_sector_leaders_{i:02d}_{etf.lower()}.png", title, bottom=True)
         print(f"  {etf}: {', '.join(top.index)}")
 
+
+# --- Marks for the Sector Leaders views (see ticker_marks.py) ---
+# Your marks (marks.csv), the automatic fundamentals ★ (SEC filings) and,
+# if a FINNHUB_API_KEY secret is set, headlines from the days of the move.
+MANUAL_MARKS, FUNDAMENTALS, HEADLINES, MARK_PREFIX = {}, {}, {}, {}
+try:
+    MANUAL_MARKS = ticker_marks.load_manual_marks()
+    _ld = _leader_close
+    _wk = trading_day_return(_ld, SECTOR_LEADER_DAYS)
+    _ld30 = _ld[_ld.index >= _ld.index[-1] - pd.Timedelta(days=30)]
+    _perfs = [trading_day_return(_ld, 1), _wk, (_ld30.iloc[-1] / _ld30.iloc[0] - 1) * 100]
+    _sectors = sorted({_sector_map[t] for t in _ld.columns if t in _sector_map})
+    _card_tickers = sorted({t for sec in _sectors for t in top_n_in_sector(_wk, sec).index})
+    _shown = sorted({t for p in _perfs for sec in _sectors for t in top_n_in_sector(p, sec).index}
+                    | set(_card_tickers))
+    FUNDAMENTALS = ticker_marks.get_fundamentals(_shown, _sector_map)
+    _start = _ld.index[-1 - SECTOR_LEADER_DAYS].date() + pd.Timedelta(days=1)
+    HEADLINES = ticker_marks.get_headlines(_card_tickers, _start, _ld.index[-1].date(), _name_map)
+    MARK_PREFIX = {t: ticker_marks.mark_prefix(t, MANUAL_MARKS, FUNDAMENTALS) for t in _shown}
+    print(f"Marks: {sum(1 for t in _shown if FUNDAMENTALS.get(t, {}).get('pass'))} of {len(_shown)} "
+          f"shown tickers pass the fundamentals rules; {len(HEADLINES)} headlines.")
+except Exception as e:
+    # Marks are extras: never let them stop the dashboard from publishing.
+    print(f"Marks unavailable this run: {e}")
 
 generate_top10_per_sector_notebook_card()
 generate_sector_5day_leader_cards()
@@ -3235,7 +3268,13 @@ print(f"Found {len(_scanner_sections)} scanner section(s)")
 # Cards that go below the Scanners section (Top 10 per sector + sector leaders)
 _bottom_html = ""
 if BOTTOM_IMAGES:
-    _bottom_html = '  <h1 class="section-title">Sector Leaders</h1>\n' + "\n".join(
+    _bottom_html = ('  <h1 class="section-title">Sector Leaders</h1>\n'
+                    '  <p class="legend-note">Marks: <b>◆ (or your own symbol)</b> = your marks from '
+                    '<code>marks.csv</code> · <b>★</b> = passes all fundamentals rules from SEC filings, '
+                    'trailing 12 months: revenue growing, net income &gt; 0, free cash flow &gt; 0, '
+                    'debt &lt; 2× equity (banks/financials: revenue and net income only) · '
+                    '<b>News</b> = a headline from the days of the move; it may not be the cause.</p>\n'
+                    ) + "\n".join(
         f"""    <section class="card">
       <h2>{_title}</h2>
       <img src="{_filename}" alt="{_title}" loading="lazy">
@@ -3270,6 +3309,7 @@ _page_html = f"""<!DOCTYPE html>
   .card h2 {{ font-size: 16px; margin: 0 0 12px; }}
   img {{ max-width: 100%; height: auto; display: block; }}
   .section-title {{ margin: 40px 0 16px; padding-top: 16px; border-top: 2px solid #e2e2e2; }}
+  .legend-note {{ color: #555; font-size: 14px; margin: -6px 0 18px; line-height: 1.5; }}
   .card h2 .open-link {{ font-size: 13px; font-weight: normal; margin-left: 10px; color: #2a78d6; }}
   .scanner-sub {{ color: #666; font-size: 13px; margin: -6px 0 10px; }}
   .scanner-frame {{ width: 100%; height: 1900px; border: 0; display: block; }}

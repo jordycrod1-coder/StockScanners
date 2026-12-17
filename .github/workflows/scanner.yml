@@ -34,6 +34,11 @@ on:
   # Also started by an outside timer (cron-job.org) through GitHub's API with
   # auto=true, because GitHub runs only a few of the scheduled slots above and
   # often hours late. auto=true runs behave exactly like scheduled ones.
+  # Saving marks.csv on GitHub rebuilds the dashboard right away so your
+  # marks show up (alert emails are NOT re-sent for these rebuilds).
+  push:
+    branches: [main]
+    paths: ['marks.csv']
   workflow_dispatch:
     inputs:
       force:
@@ -150,7 +155,9 @@ jobs:
           # If GitHub started this scheduled run so late that the market is already
           # open again, don't publish: Yahoo would hand back today's in-progress
           # prices. The after-close runs will publish today's session instead.
-          if SCHEDULED and not sched.empty and sched.index[-1].date() == now.date():
+          # marks.csv saves (push) also wait for the close, so they never publish in-progress prices.
+          PUSH = os.environ.get("EVENT") == "push"
+          if (SCHEDULED or PUSH) and not sched.empty and sched.index[-1].date() == now.date():
               open_t = sched["market_open"].iloc[-1].tz_convert(ET)
               if open_t <= now < closes.iloc[-1] + BUFFER:
                   summary(f"Market is open (started {now:%I:%M %p %Z}). Skipping; "
@@ -251,8 +258,22 @@ jobs:
           BACKTEST_PLOTLY_JS: cdn
         run: python mtf_signal_scanner.py
 
+      # Fundamentals from SEC filings are kept between runs and refreshed
+      # weekly per ticker (see ticker_marks.py), so most runs reuse them.
+      - name: Restore saved fundamentals
+        uses: actions/cache@v4
+        with:
+          path: .cache
+          key: fundamentals-${{ github.run_id }}
+          restore-keys: fundamentals-
+
       - name: Generate S&P 500 dashboard
         shell: bash
+        env:
+          # Optional: free key from finnhub.io saved as a repo secret -> headlines on the cards.
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          # SEC asks automated tools to identify themselves.
+          SEC_USER_AGENT: StockScanners dashboard ${{ github.repository }} ${{ github.repository_owner }}@users.noreply.github.com
         run: python dashboard_sp500.py | tee dashboard.log
 
       # Safety net: never publish a dashboard built on an older day than the
@@ -297,7 +318,7 @@ jobs:
   # so each session's emails are sent once and match what the dashboard shows.
   Scanner_All-Time-Highs:
     needs: [check, deploy-pages]
-    if: needs.check.outputs.run == 'true'
+    if: needs.check.outputs.run == 'true' && github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -317,7 +338,7 @@ jobs:
   # Emails only when the buy and/or sell rule fires on the session's close.
   Scanner_MTF-Buy-Sell-Signals:
     needs: [check, deploy-pages]
-    if: needs.check.outputs.run == 'true'
+    if: needs.check.outputs.run == 'true' && github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

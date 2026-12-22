@@ -1171,6 +1171,32 @@ def build_report(win, opt_start, split_date, suggest, rules):
                 meta.append({"k": f"{tf}_{name}", "tf": tf, "tfName": tfname, "name": name, "label": lab,
                              "kind": "bool"})
 
+    # Bottom/Top system round trips (closed trades + the open position, if any)
+    pos_of = {d: i for i, d in enumerate(win.index)}
+    def day_pos(t):
+        d = pd.Timestamp(t.date())
+        return pos_of.get(d, int(win.index.searchsorted(d)))
+    sys_trades = []
+    for t in SYSTEM["trades"]:
+        sys_trades.append({"ed": f"{t.entry_time:%Y-%m-%d}", "et": t.entry_time.strftime("%H:%M"),
+                           "sig": t.entry_signal, "ep": round(float(t.entry_price), 2),
+                           "xd": f"{t.exit_time:%Y-%m-%d}", "xt": t.exit_time.strftime("%H:%M"),
+                           "why": t.exit_reason, "xp": round(float(t.exit_price), 2),
+                           "pct": round(float(t.pct), 2), "days": day_pos(t.exit_time) - day_pos(t.entry_time),
+                           "peak": round(float(t.peak), 2) if t.peak else None,
+                           "give": round(float(t.giveback), 2), "epi": t.episode, "open": False})
+    pos = SYSTEM["open"]
+    if pos is not None:
+        lc, ld = float(win["Close"].iloc[-1]), win.index[-1]
+        sys_trades.append({"ed": f"{pos.entry_time:%Y-%m-%d}", "et": pos.entry_time.strftime("%H:%M"),
+                           "sig": pos.entry_signal, "ep": round(float(pos.entry_price), 2),
+                           "xd": f"{ld:%Y-%m-%d}", "xt": "", "why": "still open (last close)", "xp": round(lc, 2),
+                           "pct": round(100 * (lc / pos.entry_price - 1), 2),
+                           "days": len(win.index) - 1 - day_pos(pos.entry_time),
+                           "peak": round(float(pos.peak), 2) if pos.peak else None,
+                           "give": round(100 * (lc / pos.peak - 1), 2) if pos.peak else 0.0,
+                           "epi": pos.episode, "open": True})
+
     # Bottom/Top system events for the chart markers (inside the report window)
     sys_events = []
     lo = win.index.min()
@@ -1212,6 +1238,7 @@ def build_report(win, opt_start, split_date, suggest, rules):
         "numNames": [{"name": n, "label": lab, "step": s, "short": SHORT.get(n, n)} for n, lab, s, _ in NUM_FIELDS],
         "boolNames": [{"name": n, "label": lab, "short": SHORT.get(n, n)} for n, lab in ALL_BOOL_FIELDS],
         "sys": sys_events,
+        "sysTrades": sys_trades,
         "sysInfo": {"start": None if SYSTEM["start"] is None else f"{SYSTEM['start']:%Y-%m-%d}",
                     "trades": len(SYSTEM["trades"]), "holding": bool(SYSTEM["open"]), "error": SYSTEM["error"]},
         "bench": BENCHMARK,
@@ -1298,6 +1325,9 @@ __PLOTLY__
   table.grid th.tf { text-align:center; border-left:1px solid __GRID__; }
   table.grid td.tf { border-left:1px solid __GRID__; }
   td.na { color:#b5b4ae; text-align:center; }
+  .kpis { display:flex; flex-wrap:wrap; gap:10px; margin:4px 0 8px; }
+  .kpi { border:1px solid __GRID__; border-radius:8px; padding:8px 12px; min-width:140px; }
+  .kpi .kl { font-size:12px; color:__INK2__; } .kpi .kv { font-size:20px; font-weight:600; margin:2px 0; }
   table.grid input.n { width:50px; padding:4px 4px; }
   table.grid td.tf { padding-left:4px; padding-right:4px; }
   table.grid .cell { gap:2px; }
@@ -1431,6 +1461,17 @@ Forward horizons are in trading days (about 21 per month). Everything below foll
   <div id="tripCallout"></div>
   <div class="row" style="margin-top:6px"><label class="ctl">Trades for <select id="tripPair"></select></label></div>
   <div class="tscroll"><table id="tradeList"></table></div>
+</div>
+
+<div class="card" id="sysCard"><h2>Bottom/Top system trades <span class="pill" id="sysPill"></span></h2>
+  <div class="note" style="margin-top:0">Every entry and exit the Bottom/Top paper-trading system makes when its rules are replayed on
+  Yahoo's hourly history (about the last 2 years; earlier trades can't be replayed). This is a simulation of <code>trader.py</code>'s
+  rules, not your actual Alpaca fills. Prices are the 1H/4H candle closes the system acted on; no commissions or slippage.
+  Uses the date range above.</div>
+  <div id="sysSummary"></div>
+  <div class="row" style="margin:6px 0"><span style="flex:1"></span>
+    <button id="sysCsvBtn">Download system trades (CSV)</button></div>
+  <div class="tscroll"><table id="sysTrades"></table></div>
 </div>
 
 <div class="card"><h2 id="heatTitle">Where the forward returns are: average by indicator value</h2>
@@ -1817,7 +1858,7 @@ function trips(M) {
   });
   $('trips').innerHTML = `<tr><th>Pair</th><th class="num">Trades</th><th class="num">Median hold</th><th class="num">Middle 50%</th>` +
     `<th class="num">Avg cal. days</th><th class="num">Avg return</th><th class="num">% winners</th>` +
-    BK.map(k => `<th class="num">${k.label} d</th>`).join('') + '</tr>' + rows.join('');
+    BK.map(k => `<th class="num">${k.label} d</th>`).join('') + '</tr>' + rows.join('') + sysTripRow();
   $('trips').querySelectorAll('tr.click').forEach(tr => tr.onclick = () => { $('tripPair').value = tr.dataset.pair; $('chartPair').value = tr.dataset.pair; render(); });
 
   if (best) {
@@ -2183,10 +2224,82 @@ function hitsRules() {
 }
 
 // ---------- render ----------
+function sysTripRow() {
+  const T = sysTradesInRange(), C = T.filter(t => !t.open), open = T.find(t => t.open);
+  if (!(D.sysTrades || []).length) return '';
+  const holds = C.map(t => t.days), rets = C.map(t => t.pct);
+  const cal = C.map(t => Math.round((new Date(t.xd) - new Date(t.ed)) / 864e5));
+  const cnt = BK.map(k => holds.filter(h => h >= k.lo && h <= k.hi).length), mx = Math.max(1, ...cnt), med = median(holds);
+  return `<tr style="border-top:2px solid #c9c8c2"><td><b>Bottom/Top system</b> <span class="hint">(1H/4H, last ~2 yrs)</span></td>` +
+    `<td class="num">${C.length}${open ? ' <span class="hint">+1 open</span>' : ''}</td>` +
+    `<td class="num">${med === null ? 'n/a' : med.toFixed(0)}</td>` +
+    `<td class="num">${holds.length ? `${quant(holds, .25).toFixed(0)}–${quant(holds, .75).toFixed(0)}` : 'n/a'}</td>` +
+    `<td class="num">${cal.length ? mean(cal).toFixed(0) : 'n/a'}</td>` +
+    `<td class="num"><span class="sw" style="background:${color(mean(rets), capFor(med || 10, D.heatCap))}"></span>${pct(mean(rets))}</td>` +
+    `<td class="num">${rets.length ? (rets.filter(r => r > 0).length / rets.length * 100).toFixed(0) + '%' : 'n/a'}</td>` +
+    cnt.map(c => `<td class="num"><span class="bk" style="background:rgba(42,120,214,${(c / mx * 0.35).toFixed(2)})">${c}${holds.length ? ` · ${(c / holds.length * 100).toFixed(0)}%` : ''}</span></td>`).join('') +
+    `</tr><tr><td colspan="${7 + BK.length}" class="hint">System trades are listed in the "Bottom/Top system trades" card below.</td></tr>`;
+}
+function sysTradesInRange() {
+  const d0 = D.dates[RA], d1 = D.dates[RB];
+  return (D.sysTrades || []).filter(t => t.ed >= d0 && t.ed <= d1);
+}
+function sysTrades() {
+  const all = D.sysTrades || [], si = D.sysInfo || {};
+  if (si.error || !all.length) {
+    $('sysPill').textContent = 'none';
+    $('sysSummary').innerHTML = `<div class="note">${si.error ? 'System unavailable this run: ' + esc(si.error) : 'No system trades in the hourly history.'}</div>`;
+    $('sysTrades').innerHTML = ''; return;
+  }
+  const T = sysTradesInRange(), C = T.filter(t => !t.open), open = T.find(t => t.open);
+  $('sysPill').textContent = `${C.length} closed${open ? ' + 1 open' : ''}`;
+  const avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+  const wins = C.filter(t => t.pct > 0), loss = C.filter(t => t.pct <= 0);
+  const comp = C.length ? (C.reduce((g, t) => g * (1 + t.pct / 100), 1) - 1) * 100 : null;
+  // buy-and-hold over the same span: first system entry close -> last close in range
+  let bh = null;
+  if (T.length) {
+    const i0 = D.dates.indexOf(T[0].ed), c = D.close;
+    if (i0 >= 0 && c) bh = (c[RB] / c[i0] - 1) * 100;
+  }
+  const big = (lab, v, sub = '') => `<div class="kpi"><div class="kl">${lab}</div><div class="kv">${v}</div>${sub ? `<div class="hint">${sub}</div>` : ''}</div>`;
+  const best = C.length ? C.reduce((a, b) => b.pct > a.pct ? b : a) : null, worst = C.length ? C.reduce((a, b) => b.pct < a.pct ? b : a) : null;
+  $('sysSummary').innerHTML = !T.length ? '<div class="note">No system trades started in the selected date range.</div>' :
+    `<div class="kpis">` +
+    big('Closed trades', C.length, open ? 'plus 1 still open' : '') +
+    big('Win rate', C.length ? (100 * wins.length / C.length).toFixed(0) + '%' : 'n/a', `${wins.length} up / ${loss.length} down`) +
+    big('Average trade', pct(avg(C.map(t => t.pct))), `wins ${pct(avg(wins.map(t => t.pct)))} · losses ${pct(avg(loss.map(t => t.pct)))}`) +
+    big('All trades compounded', pct(comp, 1), bh === null ? '' : `buy and hold same span: ${pct(bh, 1)}`) +
+    big('Average hold', C.length ? avg(C.map(t => t.days)).toFixed(1) + ' days' : 'n/a', 'trading days, entry to exit') +
+    big('Best / worst', best ? `${pct(best.pct, 1)} / ${pct(worst.pct, 1)}` : 'n/a') +
+    `</div>`;
+  const rows = T.slice().reverse().map(t => {
+    const cp = capFor(Math.max(t.days, 5), D.cap);
+    return `<tr${t.open ? ' style="background:#fff8e6"' : ''}><td>${fmtDate(t.ed)} <span class="hint">${t.et} CT</span></td><td class="hint">${esc(t.sig)}</td>` +
+      `<td class="num">$${t.ep.toFixed(2)}</td><td>${t.open ? '<b>open</b>' : fmtDate(t.xd) + ` <span class="hint">${t.xt} CT</span>`}</td>` +
+      `<td class="hint" title="${esc(t.why)}">${esc(t.why.split(' — ')[0])}</td><td class="num">$${t.xp.toFixed(2)}</td>` +
+      `<td class="num" style="background:${color(t.pct, cp)};color:${txtColor(t.pct, cp)}">${pct(t.pct)}</td><td class="num">${t.days}</td>` +
+      `<td class="num">${t.peak === null ? '' : '$' + t.peak.toFixed(2)}</td><td class="num">${pct(t.give)}</td></tr>`;
+  }).join('');
+  $('sysTrades').innerHTML = `<tr><th>Entry (CT)</th><th>Entry signal</th><th class="num">Entry $</th><th>Exit (CT)</th><th>Exit reason</th>` +
+    `<th class="num">Exit $</th><th class="num">Return</th><th class="num">Days held</th><th class="num">Peak $</th>` +
+    `<th class="num" title="Exit price vs the highest close while holding">Gave back</th></tr>` + rows;
+}
+function sysCsv() {
+  const T = sysTradesInRange(), q = v => `"${String(v).replace(/"/g, '""')}"`;
+  const head = ['entry_date', 'entry_time_ct', 'entry_signal', 'entry_price', 'exit_date', 'exit_time_ct', 'exit_reason', 'exit_price',
+                'return_pct', 'days_held', 'peak_price', 'gave_back_pct', 'episode', 'open'];
+  const lines = [head.join(',')].concat(T.map(t => [t.ed, t.et, q(t.sig), t.ep, t.xd, t.xt, q(t.why), t.xp, t.pct, t.days,
+    t.peak === null ? '' : t.peak, t.give, q(t.epi), t.open ? 'yes' : 'no'].join(',')));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lines.join('\n')], {type: 'text/csv'}));
+  a.download = `${D.ticker || 'TSLA'}_bottom_top_system_trades.csv`; a.click();
+}
+
 function render() {
   const M = Object.fromEntries(SLOTS.map(s => [s.id, mask(s.id)]));
   const ST = Object.fromEntries(SLOTS.map(s => [s.id, statsOf(M[s.id], H)]));
-  drawTabs(); alertSetup(); fillGrid(); results(ST); today(M); chart(ST, M); trips(M); heat(); sugg(); hitControls(); hits(M);
+  drawTabs(); alertSetup(); fillGrid(); results(ST); today(M); chart(ST, M); sysTrades(); trips(M); heat(); sugg(); hitControls(); hits(M);
   autosave();
 }
 function postHeight() {
@@ -2201,6 +2314,7 @@ function postHeight() {
   SLOTS.forEach(s => { state[s.id] = condsToState(D.rules[s.id].conds); setSlotName(s.id, D.rules[s.id].name); });
   const pairOpts = PAIRS.map(p => `<option value="${p.id}">${p.label}</option>`).join('');
   $('tripPair').innerHTML = $('chartPair').innerHTML = pairOpts;
+  $('sysCsvBtn').addEventListener('click', sysCsv);
 
   // Restore view settings from the last visit, but not its rules: if they differed from the
   // email rules, keep them aside so "Restore those edits" can bring them back.

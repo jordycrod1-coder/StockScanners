@@ -39,8 +39,25 @@ Daily, 20 weeks on Weekly, 20 months on Monthly), like the notebook's RSI 14 etc
               (Weekly/Monthly compare the week/month-to-date RSI with the last
               completed bars, so they are noisier early in a week or month.)
 
-Hover over any buy/sell marker on the price chart to see every indicator's Daily,
-Weekly and Monthly value on that day (also shown in the panel under the chart).
+1-Hour and 4-Hour timeframes
+----------------------------
+Every indicator is also computed on 1-hour and 4-hour candles, built exactly
+like the Bottom/Top paper trader builds them (America/Chicago session: 1H
+candles start 8:30, 9:30 ... 14:30, the last one is the half hour to the 3:00
+close; 4H = 8:30-12:30 and 12:30-3:00). A day's 1H/4H value is the reading of
+the last candle that completed by that day's close. Yahoo only serves about
+2 years of hourly data, so 1H/4H filters are blank (n/a, never pass) before then.
+
+Bottom/Top system (from the Alpaca paper trader, bottom_top_system.py)
+-----------------------------------------------------------------------
+The trader's signals are replayed on the same hourly data and shown as markers
+on the price chart (Watch, Support Held, Stochastic Cross, Failed, Extended
+Divergence, Extended Cross, system entry/exit). Each one is also a yes/no filter
+in the "Bottom/Top system" column ("fired on this day"), plus "system holding a
+position at the close", so you can combine them with any other indicator.
+
+Hover over any buy/sell marker on the price chart to see every indicator's 1-Hour,
+4-Hour, Daily, Weekly and Monthly value on that day (also shown in the panel under the chart).
 
 Two ways to find good values:
   1. Interactive report (HTML): every indicator on every timeframe is a filter for
@@ -102,6 +119,12 @@ import pandas as pd
 import yfinance as yf
 from plotly.offline import get_plotlyjs, get_plotlyjs_version
 
+try:
+    import bottom_top_system as bts   # Bottom/Top system signals (copied from the paper trader)
+except Exception as _e:              # the scanner still works without it
+    bts = None
+    print(f"Note: bottom_top_system.py not available ({_e}); system signals skipped.")
+
 warnings.filterwarnings("ignore")
 
 # ============================================================
@@ -157,6 +180,8 @@ RS_PERIOD = 20               # RS vs SPY: change of the price ratio over N bars
 RS_ACCEL_PERIOD = 5          # RS acceleration: RS now minus RS this many bars ago
 RSI_SLOPE_PERIOD = 3         # RSI direction: RSI now minus RSI this many bars ago
 ROC_PERIOD = 12              # price momentum: % change over N bars (12 = the classic ROC setting)
+EMA_PERIOD = 20              # "Price vs 20 EMA" (the paper trader's 4H trend-exit line)
+INTRADAY_PERIOD = "730d"     # hourly history for the 1H/4H timeframes (Yahoo's limit is ~730 days)
 SMA_PERIODS = [5, 10, 20, 50] # "Price vs SMA": one % field + one yes/no field per SMA
                              # (field names follow the numbers: SMA5_Pct, Above_SMA5, ...)
 
@@ -219,7 +244,12 @@ MARKET_TZ = "America/New_York"
 # FIELDS
 # ============================================================
 
-TIMEFRAMES = [("D", "Daily", "D"), ("W", "Weekly", "W-FRI"), ("M", "Monthly", "M")]
+# H1/H4 = hourly candles (see build_intraday_fields). S = Bottom/Top system signals:
+# it only has the SYS_BOOL_FIELDS yes/no fields, and they exist only in that column.
+TIMEFRAMES = [("H1", "1-Hour", "1H"), ("H4", "4-Hour", "4H"), ("D", "Daily", "D"),
+              ("W", "Weekly", "W-FRI"), ("M", "Monthly", "M"), ("S", "Bottom/Top system", "SYS")]
+INTRADAY_TFS = ("H1", "H4")
+OPT_TFS = ("D", "W", "M")     # the optimizer and the warm-up window use these (10+ years of data)
 
 NUM_FIELDS = [   # name, label, step for the filter input, decimals kept
     ("RSI", "RSI (14)", 1, 2),
@@ -238,6 +268,7 @@ NUM_FIELDS = [   # name, label, step for the filter input, decimals kept
     ("RS_SPY", f"RS vs {BENCHMARK}, {RS_PERIOD}-bar %", 1, 2),
     ("RS_Accel", f"RS acceleration ({RS_ACCEL_PERIOD}-bar change)", 1, 2),
     ("ROC", f"Price momentum, ROC {ROC_PERIOD} %", 1, 2),
+    ("EMA20_Pct", f"Price vs {EMA_PERIOD} EMA, %", 1, 2),
 ]
 BOOL_FIELDS = [
     ("MACD_Bull", "MACD above signal"),
@@ -250,7 +281,21 @@ BOOL_FIELDS = [
     *[(f"Above_SMA{p}", f"Close above {p} SMA") for p in SMA_PERIODS],
     ("SMA_Stack_Bull", "SMAs stacked bullish (" + " > ".join(map(str, SMA_PERIODS)) + ")"),
     ("SMA_Stack_Bear", "SMAs stacked bearish (" + " < ".join(map(str, SMA_PERIODS)) + ")"),
+    ("Above_EMA20", f"Close above {EMA_PERIOD} EMA"),
 ]
+# Bottom/Top system (paper trader) events, as yes/no "fired on this day" fields.
+SYS_EVENTS = [  # field, label, (lane, signal-name prefix) from bottom_top_system
+    ("Sys_Watch", "Bottom Watch", ("Bottom", "Watch")),
+    ("Sys_Support", "Bottom Support Held", ("Bottom", "Support Held")),
+    ("Sys_Cross", "Bottom Stochastic Cross", ("Bottom", "Stochastic Cross")),
+    ("Sys_BFail", "Bottom Failed", ("Bottom", "Failed")),
+    ("Sys_TDiv", "Top Extended Divergence", ("Top", "Extended Divergence")),
+    ("Sys_TCross", "Top Extended Cross", ("Top", "Extended Cross")),
+    ("Sys_TFail", "Top Failed", ("Top", "Failed")),
+    ("Sys_Entry", "entry (position opened)", ("Paper", "Position Opened")),
+    ("Sys_Exit", "exit (position closed)", ("Paper", "POSITION EXIT")),
+]
+SYS_BOOL_FIELDS = [(f, lab) for f, lab, _ in SYS_EVENTS] + [("Sys_Holding", "holding a position at the close")]
 # Short names for the chart tooltip
 SHORT = {"RSI": "RSI 14", "RSI_Slope": f"RSI slope {RSI_SLOPE_PERIOD}", "RSI_Rising": "RSI rising", "StochK": "Stoch %K", "StochD": "Stoch %D", "MFI": "MFI 14", "CMF": "CMF 20",
          "MACD": "MACD $", "Signal": "MACD sig $", "Hist": "MACD hist $", "MACD_Pct": "MACD %px",
@@ -258,6 +303,10 @@ SHORT = {"RSI": "RSI 14", "RSI_Slope": f"RSI slope {RSI_SLOPE_PERIOD}", "RSI_Ris
          "ROC": f"ROC {ROC_PERIOD} %", "MACD_Bull": "MACD>sig", "MACD_Pos": "MACD>0",
          "Hist_Rising": "Hist rising", "Stoch_Bull": "%K>%D", "Flow_Bull": "Flow bull", "Candle_Up": "Candle up",
          "SMA_Stack_Bull": "SMA stack up", "SMA_Stack_Bear": "SMA stack dn",
+         "EMA20_Pct": f"vs EMA{EMA_PERIOD} %", "Above_EMA20": f">EMA{EMA_PERIOD}",
+         "Sys_Watch": "Sys watch", "Sys_Support": "Sys support", "Sys_Cross": "Sys cross", "Sys_BFail": "Sys B fail",
+         "Sys_TDiv": "Sys top div", "Sys_TCross": "Sys top x", "Sys_TFail": "Sys T fail",
+         "Sys_Entry": "Sys entry", "Sys_Exit": "Sys exit", "Sys_Holding": "Sys holding",
          **{f"SMA{p}_Pct": f"vs SMA{p} %" for p in SMA_PERIODS}, **{f"Above_SMA{p}": f">SMA{p}" for p in SMA_PERIODS}}
 # The optimizer skips raw-dollar MACD fields: $ values from a $20 stock and a $400 stock
 # aren't comparable, so it uses the % of price versions instead.
@@ -268,11 +317,20 @@ OPT_NUM_FIELDS = ["RSI", "RSI_Slope", "StochK", "StochD", "MFI", "CMF", "MACD_Pc
 # (n/a) early in the window instead of shortening it; a blank value never passes a filter.
 CORE_FIELDS = ["RSI", "StochK", "StochD", "MFI", "CMF", "MACD", "Signal", "Hist", "MACD_Pct", "Hist_Pct"]
 
-NUM_KEYS = [f"{tf}_{n}" for tf, _, _ in TIMEFRAMES for n, *_ in NUM_FIELDS]
-BOOL_KEYS = [f"{tf}_{n}" for tf, _, _ in TIMEFRAMES for n, _ in BOOL_FIELDS]
-CORE_KEYS = [f"{tf}_{n}" for tf, _, _ in TIMEFRAMES for n in CORE_FIELDS]
+def tf_num_names(tf):
+    return [] if tf == "S" else [n for n, *_ in NUM_FIELDS]
+
+
+def tf_bool_names(tf):
+    return [n for n, _ in SYS_BOOL_FIELDS] if tf == "S" else [n for n, _ in BOOL_FIELDS]
+
+
+NUM_KEYS = [f"{tf}_{n}" for tf, _, _ in TIMEFRAMES for n in tf_num_names(tf)]
+BOOL_KEYS = [f"{tf}_{n}" for tf, _, _ in TIMEFRAMES for n in tf_bool_names(tf)]
+CORE_KEYS = [f"{tf}_{n}" for tf in OPT_TFS for n in CORE_FIELDS]
 ALL_KEYS = NUM_KEYS + BOOL_KEYS
-LABEL = {n: lab for n, lab, *_ in NUM_FIELDS} | {n: lab for n, lab in BOOL_FIELDS}
+ALL_BOOL_FIELDS = BOOL_FIELDS + SYS_BOOL_FIELDS
+LABEL = {n: lab for n, lab, *_ in NUM_FIELDS} | {n: lab for n, lab in ALL_BOOL_FIELDS}
 TF_NAME = {tf: name for tf, name, _ in TIMEFRAMES}
 DECIMALS = {n: d for n, _, _, d in NUM_FIELDS}
 
@@ -350,6 +408,7 @@ def added_indicators(df):
         for p in SMA_PERIODS:
             out[f"SMA{p}"] = df["Close"].rolling(p).mean()
         out["ROC"] = (df["Close"] / df["Close"].shift(ROC_PERIOD) - 1) * 100
+        out["EMA20"] = df["Close"].ewm(span=EMA_PERIOD, adjust=False).mean()
         ratio = df["Close"] / df["Bench"]
         out["RS"] = (ratio / ratio.shift(RS_PERIOD) - 1) * 100
         out["RS_Accel"] = out["RS"] - out["RS"].shift(RS_ACCEL_PERIOD)
@@ -456,6 +515,10 @@ def partial_bar_indicators(daily: pd.DataFrame, freq: str) -> pd.DataFrame:
         smas = {f"SMA{p}": (prev(bars["Close"].rolling(p - 1).sum()) + C) / p if p > 1 else C
                 for p in SMA_PERIODS}
 
+        # EMA20 including today's partial close (one EMA step from the last completed bar)
+        a20 = 2 / (EMA_PERIOD + 1)
+        ema20_p = np.where(first, C, a20 * C + (1 - a20) * prev(add["EMA20"]))
+
         # Momentum and relative strength vs benchmark
         roc_p = (C / prev(bars["Close"], ROC_PERIOD) - 1) * 100
         ratio = bars["Close"] / bars["Bench"]
@@ -466,7 +529,7 @@ def partial_bar_indicators(daily: pd.DataFrame, freq: str) -> pd.DataFrame:
         "Open": O, "Close": C, "MACD": macd, "Signal": sig, "RSI": rsi_p, "%K": k_p, "%D": d_stoch,
         "MFI": mfi_p, "CMF": cmf_p, "Hist_Prev": prev(ind["MACD"] - ind["Signal"]),
         "RSI_Prev1": prev(ind["RSI"]), "RSI_PrevN": prev(ind["RSI"], RSI_SLOPE_PERIOD),
-        "RVOL": rvol_p, **smas, "ROC": roc_p, "RS": rs_p, "RS_Accel": rs_acc_p,
+        "RVOL": rvol_p, **smas, "ROC": roc_p, "RS": rs_p, "RS_Accel": rs_acc_p, "EMA20": ema20_p,
     }, index=daily.index)
 
 
@@ -498,6 +561,7 @@ def timeframe_fields(tf: str, x: pd.DataFrame) -> pd.DataFrame:
         "RVOL": x["RVOL"],
         **{f"SMA{p}_Pct": (x["Close"] / sma[p] - 1) * 100 for p in SMA_PERIODS},
         "RS_SPY": x["RS"], "RS_Accel": x["RS_Accel"], "ROC": x["ROC"],
+        "EMA20_Pct": (x["Close"] / x["EMA20"] - 1) * 100,
         # the notebook colors a histogram bar green when it is >= the previous bar
         "MACD_Bull": flag(x["MACD"] > x["Signal"]),
         "MACD_Pos": flag(x["MACD"] > 0),
@@ -509,19 +573,82 @@ def timeframe_fields(tf: str, x: pd.DataFrame) -> pd.DataFrame:
         **{f"Above_SMA{p}": flag(x["Close"] > sma[p], sma[p].notna()) for p in SMA_PERIODS},
         "SMA_Stack_Bull": flag(stack_bull, sma_known),
         "SMA_Stack_Bear": flag(stack_bear, sma_known),
+        "Above_EMA20": flag(x["Close"] > x["EMA20"], x["EMA20"].notna()),
     }, index=x.index)
     return out.add_prefix(f"{tf}_")
 
 
-def build_history(daily: pd.DataFrame) -> pd.DataFrame:
+def candles_frame(candles):
+    """bottom_top_system Candle list -> OHLCV frame indexed by candle END time (CT)."""
+    return pd.DataFrame({"Open": [c.o for c in candles], "High": [c.h for c in candles],
+                         "Low": [c.l for c in candles], "Close": [c.c for c in candles],
+                         "Volume": [c.v for c in candles]},
+                        index=pd.DatetimeIndex([c.end for c in candles]))
+
+
+def build_intraday_fields(intraday, daily_index):
+    """1H / 4H scanner fields per trading day: the reading of the last candle that
+    completed by that day's close. Blank where there is no hourly data."""
+    parts = []
+    for tf in INTRADAY_TFS:
+        cols = [f"{tf}_{n}" for n in tf_num_names(tf)] + [f"{tf}_{n}" for n in tf_bool_names(tf)]
+        bars = intraday.get(tf) if intraday else None
+        if bars is None or bars.empty:
+            parts.append(pd.DataFrame(np.nan, index=daily_index, columns=cols))
+            continue
+        x = compute_indicators(bars)
+        x = x.join(added_indicators(bars.assign(NDays=1.0)))
+        f = timeframe_fields(tf, x)
+        day = pd.DatetimeIndex(f.index.tz_convert("America/Chicago").date if f.index.tz is not None
+                               else f.index.date)
+        f = f.assign(_day=day).groupby("_day").tail(1).set_index("_day")
+        f.index = pd.DatetimeIndex(f.index)
+        parts.append(f.reindex(daily_index)[cols])
+    return pd.concat(parts, axis=1)
+
+
+def build_system_fields(system, daily_index):
+    """Bottom/Top system events as yes/no 'fired on this day' fields (blank before the
+    system has enough hourly history to evaluate)."""
+    cols = [f"S_{n}" for n, _ in SYS_BOOL_FIELDS]
+    out = pd.DataFrame(np.nan, index=daily_index, columns=cols)
+    if not system or system.get("start") is None:
+        return out
+    known = daily_index >= system["start"]
+    out.loc[known, :] = 0.0
+    for sig in system["signals"]:
+        d = pd.Timestamp(sig.time.date())
+        if d not in out.index:
+            continue
+        for f, _, (lane, prefix) in SYS_EVENTS:
+            if sig.lane == lane and sig.name.startswith(prefix):
+                out.loc[d, f"S_{f}"] = 1.0
+    # holding at the close: replay entries / exits in time order
+    holding, by_day = False, {}
+    for sig in sorted(system["signals"], key=lambda z: z.time):
+        if sig.lane == "Paper":
+            holding = sig.name == "Position Opened"
+            by_day[pd.Timestamp(sig.time.date())] = holding
+    state = False
+    for d in daily_index[known]:
+        state = by_day.get(d, state)
+        out.loc[d, "S_Sys_Holding"] = 1.0 if state else 0.0
+    return out
+
+
+def build_history(daily: pd.DataFrame, intraday=None, system=None) -> pd.DataFrame:
     parts = []
     for tf, _, freq in TIMEFRAMES:
+        if tf in INTRADAY_TFS or tf == "S":
+            continue
         if tf == "D":
             x = compute_indicators(daily)
             x = x.join(added_indicators(daily.assign(NDays=1.0)))
         else:
             x = partial_bar_indicators(daily, freq)
         parts.append(timeframe_fields(tf, x))
+    parts.append(build_intraday_fields(intraday, daily.index))
+    parts.append(build_system_fields(system, daily.index))
     hist = pd.concat(parts, axis=1)[ALL_KEYS]
     hist.insert(0, "Close", daily["Close"])
     for n in FORWARD_DAYS:
@@ -606,8 +733,9 @@ def nice(name, v):
 
 
 def candidates(train):
+    # 1H/4H/system fields only cover ~2 years, so the optimizer (5-year window) skips them.
     out = []
-    for tf, _, _ in TIMEFRAMES:
+    for tf in OPT_TFS:
         for name in OPT_NUM_FIELDS:
             k = f"{tf}_{name}"
             qs = np.nanquantile(train[k].values, np.arange(0.05, 0.951, 0.05))
@@ -693,8 +821,8 @@ def streak(mask):
 # DATA
 # ============================================================
 
-def load_daily(ticker):
-    df = yf.download(ticker, period=DATA_PERIOD, interval="1d", auto_adjust=True, progress=False)
+def load_daily(ticker, adjust=True):
+    df = yf.download(ticker, period=DATA_PERIOD, interval="1d", auto_adjust=adjust, progress=False)
     if df is None or df.empty:
         raise SystemExit(f"No data returned for {ticker}.")
     if isinstance(df.columns, pd.MultiIndex):
@@ -719,10 +847,67 @@ def load_benchmark(index):
         return pd.Series(np.nan, index=index)
 
 
+def load_hourly(ticker):
+    """Regular-session 60-minute bars (index = bar start, tz-aware), ~2 years."""
+    df = yf.download(ticker, period=INTRADAY_PERIOD, interval="60m", auto_adjust=False,
+                     prepost=False, progress=False)
+    if df is None or df.empty:
+        return None
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df.rename(columns=str.title)[["Open", "High", "Low", "Close", "Volume"]]
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC")
+    return df[~df.index.duplicated(keep="last")].dropna(subset=["Close"]).sort_index()
+
+
+SYSTEM = {"signals": [], "trades": [], "start": None, "open": None, "error": None}
+
+
+def prepare_intraday(daily_raw):
+    """1H/4H candles (built exactly like the paper trader) + Bottom/Top system replay."""
+    if bts is None:
+        return {}, None
+    try:
+        bars = load_hourly(TICKER)
+        if bars is None:
+            raise ValueError("no hourly data returned")
+        now = datetime.now(ZoneInfo("America/Chicago"))
+        signals, trades, c1, c4, pos = bts.run_system(bars, daily_raw.tail(1300), now)
+        out = {"H1": candles_frame(c1), "H4": candles_frame(c4)}
+        try:
+            bench = load_hourly(BENCHMARK)
+            b1, b4 = bts.build_candles(bts.bars_from_df(bench), now) if bench is not None else ([], [])
+            for tf, bc in (("H1", b1), ("H4", b4)):
+                b = candles_frame(bc)["Close"] if bc else pd.Series(dtype=float)
+                out[tf]["Bench"] = b.reindex(out[tf].index.union(b.index)).ffill().reindex(out[tf].index)
+        except Exception as e:
+            print(f"Warning: no hourly {BENCHMARK} data ({e}); 1H/4H RS fields will be blank.")
+            for tf in INTRADAY_TFS:
+                out[tf]["Bench"] = np.nan
+        ready = [c.end for c in c4 if c.k is not None]
+        start = pd.Timestamp(ready[0].date()) if ready else None
+        SYSTEM.update(signals=signals, trades=trades, start=start, open=pos)
+        print(f"Hourly data: {len(c1)} completed 1H / {len(c4)} completed 4H candles "
+              f"({c1[0].end:%Y-%m-%d} to {c1[-1].end:%Y-%m-%d %H:%M} CT). Bottom/Top system: "
+              f"{len(signals)} signals, {len(trades)} closed trades, "
+              f"{'HOLDING' if pos else 'flat'} now.")
+        return out, SYSTEM
+    except Exception as e:
+        SYSTEM["error"] = str(e)
+        print(f"Warning: 1H/4H timeframes and system signals unavailable ({e}); those fields will be blank.")
+        return {}, None
+
+
 def prepare():
     daily = load_daily(TICKER)
     daily["Bench"] = load_benchmark(daily.index)
-    hist = build_history(daily)
+    try:   # the paper trader uses unadjusted daily bars for its swing lows
+        daily_raw = load_daily(TICKER, adjust=False)
+    except (SystemExit, Exception):
+        daily_raw = daily
+    intraday, system = prepare_intraday(daily_raw)
+    hist = build_history(daily, intraday, system)
     valid = hist[CORE_KEYS].notna().all(axis=1)
     if not valid.any():
         raise SystemExit(f"{TICKER}: not enough history to warm up the monthly indicators.")
@@ -944,13 +1129,16 @@ def run_alerts(win, suggest, rules, split_date, force=False):
         lines.append(f"  {lab:<7} {r['name']}  [{SOURCE_TEXT[r['source']]}]  today: {state}")
     if RULES_INFO["found"]:
         lines.append(f"  (rules file {RULES_INFO['file']}, exported {RULES_INFO['exported'] or 'n/a'})")
-    lines += ["", "Today's readings (Daily / Weekly / Monthly):"]
+    tfs = [tf for tf, _, _ in TIMEFRAMES if tf != "S"]
+    lines += ["", "Today's readings (" + " / ".join(TF_NAME[tf] for tf in tfs) + "):"]
     for name, lab, *_ in NUM_FIELDS:
-        vals = " / ".join(fmt_val(f"{tf}_{name}", last[f"{tf}_{name}"]) for tf, _, _ in TIMEFRAMES)
+        vals = " / ".join(fmt_val(f"{tf}_{name}", last[f"{tf}_{name}"]) for tf in tfs)
         lines.append(f"  {lab:<40} {vals}")
     for name, lab in BOOL_FIELDS:
-        vals = " / ".join(fmt_val(f"{tf}_{name}", last[f"{tf}_{name}"]) for tf, _, _ in TIMEFRAMES)
+        vals = " / ".join(fmt_val(f"{tf}_{name}", last[f"{tf}_{name}"]) for tf in tfs)
         lines.append(f"  {lab:<40} {vals}")
+    sys_today = [lab for name, lab in SYS_BOOL_FIELDS if last.get(f"S_{name}") == 1]
+    lines += ["", "Bottom/Top system today: " + (", ".join(sys_today) if sys_today else "no system events")]
     if os.environ.get("DASHBOARD_URL"):
         lines += ["", f"Dashboard: {os.environ['DASHBOARD_URL']}"]
     lines += ["", "Automated scanner alert based on historical indicator behavior. Not financial advice."]
@@ -975,11 +1163,24 @@ def build_report(win, opt_start, split_date, suggest, rules):
     meta = []
     for tf, tfname, _ in TIMEFRAMES:
         for name, lab, step, nd in NUM_FIELDS:
-            meta.append({"k": f"{tf}_{name}", "tf": tf, "tfName": tfname, "name": name, "label": lab,
-                         "kind": "num", "step": step, "nd": nd})
-        for name, lab in BOOL_FIELDS:
-            meta.append({"k": f"{tf}_{name}", "tf": tf, "tfName": tfname, "name": name, "label": lab,
-                         "kind": "bool"})
+            if name in tf_num_names(tf):
+                meta.append({"k": f"{tf}_{name}", "tf": tf, "tfName": tfname, "name": name, "label": lab,
+                             "kind": "num", "step": step, "nd": nd})
+        for name, lab in ALL_BOOL_FIELDS:
+            if name in tf_bool_names(tf):
+                meta.append({"k": f"{tf}_{name}", "tf": tf, "tfName": tfname, "name": name, "label": lab,
+                             "kind": "bool"})
+
+    # Bottom/Top system events for the chart markers (inside the report window)
+    sys_events = []
+    lo = win.index.min()
+    for sig in SYSTEM["signals"]:
+        d = pd.Timestamp(sig.time.date())
+        if d < lo:
+            continue
+        sys_events.append({"d": f"{d:%Y-%m-%d}", "t": sig.time.strftime("%H:%M CT"), "lane": sig.lane,
+                           "name": sig.name, "p": round(float(sig.price), 2), "ep": sig.episode,
+                           "det": sig.detail})
 
     feats = {}
     for k in ALL_KEYS:
@@ -1009,7 +1210,10 @@ def build_report(win, opt_start, split_date, suggest, rules):
         "meta": meta,
         "tfs": [{"tf": tf, "name": name} for tf, name, _ in TIMEFRAMES],
         "numNames": [{"name": n, "label": lab, "step": s, "short": SHORT.get(n, n)} for n, lab, s, _ in NUM_FIELDS],
-        "boolNames": [{"name": n, "label": lab, "short": SHORT.get(n, n)} for n, lab in BOOL_FIELDS],
+        "boolNames": [{"name": n, "label": lab, "short": SHORT.get(n, n)} for n, lab in ALL_BOOL_FIELDS],
+        "sys": sys_events,
+        "sysInfo": {"start": None if SYSTEM["start"] is None else f"{SYSTEM['start']:%Y-%m-%d}",
+                    "trades": len(SYSTEM["trades"]), "holding": bool(SYSTEM["open"]), "error": SYSTEM["error"]},
         "bench": BENCHMARK,
         "slots": [{"id": s, "label": lab, "dir": d, "var": var} for s, lab, d, var, _ in SLOTS],
         "rules": {s: {"conds": rules[s]["conds"], "source": rules[s]["source"], "name": rules[s]["name"]} for s in rules},
@@ -1093,6 +1297,10 @@ __PLOTLY__
   table.grid td.lab { font-weight:500; padding-top:9px; }
   table.grid th.tf { text-align:center; border-left:1px solid __GRID__; }
   table.grid td.tf { border-left:1px solid __GRID__; }
+  td.na { color:#b5b4ae; text-align:center; }
+  table.grid input.n { width:50px; padding:4px 4px; }
+  table.grid td.tf { padding-left:4px; padding-right:4px; }
+  table.grid .cell { gap:2px; }
   .cell { display:flex; align-items:center; gap:4px; }
   .now { font-size:11px; color:__INK2__; margin-top:2px; }
   .now.ok { color:#0b5a24; font-weight:600; }
@@ -1199,6 +1407,7 @@ Forward horizons are in trading days (about 21 per month). Everything below foll
 <div class="card"><h2>Price with buy and sell signals</h2>
   <div class="row">
     <label class="ctl"><input type="checkbox" id="logY" checked> log price scale</label>
+    <label class="ctl"><input type="checkbox" id="showSys" checked> Bottom/Top system signals</label>
     <label class="ctl"><input type="checkbox" id="showTrips"> draw round trips for</label>
     <select id="chartPair"></select>
   </div>
@@ -1211,7 +1420,7 @@ Forward horizons are in trading days (about 21 per month). Everything below foll
     <span style="flex:1"></span>
     <button id="hitsCsvBtn" title="Every day in the date range where Buy 1, Buy 2, Sell 1 or Sell 2 (as currently loaded, saved or not) fired, with all D/W/M indicator values and forward returns">Download chart hits (CSV)</button>
     <button id="hitsRulesBtn" title="The four rules behind the hits file, with their template names">Download hit rules (JSON)</button></div>
-  <div id="sigDetail" class="tscroll"><div class="note">Hover over or click a buy/sell marker to see its full Daily / Weekly / Monthly indicator readout here.</div></div>
+  <div id="sigDetail" class="tscroll"><div class="note">Hover over or click a buy/sell marker to see its full 1-Hour / 4-Hour / Daily / Weekly / Monthly indicator readout here.</div></div>
 </div>
 
 <div class="card"><h2>Round trips: how long from buy to sell <span class="pill" id="tripPill"></span></h2>
@@ -1278,6 +1487,18 @@ const STY = {
   sell2: {sym: 'square', col: '#7b3fb0', off: 1.08, short: 'S2', mark: '■'},
 };
 const BUYS = SLOTS.filter(s => s.dir > 0).map(s => s.id), SELLS = SLOTS.filter(s => s.dir < 0).map(s => s.id);
+// Bottom/Top system marker styles (one legend entry each; click to hide)
+const SYS_STY = [
+  {lane: 'Bottom', pre: 'Watch', label: 'Sys Bottom watch', sym: 'diamond-open', size: 9, col: '#8a8984', fill: 'rgba(0,0,0,0)'},
+  {lane: 'Bottom', pre: 'Support Held', label: 'Sys Support held', sym: 'triangle-up-open', size: 11, col: '#0f8b8d', fill: 'rgba(0,0,0,0)'},
+  {lane: 'Bottom', pre: 'Stochastic Cross', label: 'Sys Stoch cross', sym: 'triangle-up', size: 11, col: '#0f8b8d', fill: '#7fd1d2'},
+  {lane: 'Bottom', pre: 'Failed', label: 'Sys Bottom failed', sym: 'x', size: 9, col: '#c0392b', fill: '#c0392b'},
+  {lane: 'Top', pre: 'Extended Divergence', label: 'Sys Top divergence', sym: 'triangle-down-open', size: 11, col: '#d35400', fill: 'rgba(0,0,0,0)'},
+  {lane: 'Top', pre: 'Extended Cross', label: 'Sys Top cross', sym: 'triangle-down', size: 11, col: '#d35400', fill: '#f0a86e'},
+  {lane: 'Top', pre: 'Failed', label: 'Sys Top failed', sym: 'x', size: 9, col: '#7f8c8d', fill: '#7f8c8d'},
+  {lane: 'Paper', pre: 'Position Opened', label: 'Sys ENTRY', sym: 'star', size: 15, col: '#0b5a24', fill: '#4fae68'},
+  {lane: 'Paper', pre: 'POSITION EXIT', label: 'Sys EXIT', sym: 'star', size: 15, col: '#8e1b1b', fill: '#e0584e'},
+];
 let side = 'buy1', H = String(D.target), RA = 0, RB = N - 1;
 const state = Object.fromEntries(SLOTS.map(s => [s.id, {}]));
 
@@ -1470,6 +1691,7 @@ function drawGrid() {
   D.numNames.forEach(n => {
     h += `<tr class="set"><td class="lab">${n.label}</td>` + D.tfs.map(t => {
       const k = `${t.tf}_${n.name}`;
+      if (!MK[k]) return '<td class="tf na">—</td>';
       return `<td class="tf" data-k="${k}"><div class="cell"><input class="n" type="number" step="${n.step}" data-k="${k}" data-b="min" placeholder="min">` +
         `to <input class="n" type="number" step="${n.step}" data-k="${k}" data-b="max" placeholder="max"></div><div class="now" data-now="${k}"></div></td>`;
     }).join('') + '</tr>';
@@ -1477,6 +1699,7 @@ function drawGrid() {
   D.boolNames.forEach(n => {
     h += `<tr class="set"><td class="lab">${n.label}</td>` + D.tfs.map(t => {
       const k = `${t.tf}_${n.name}`;
+      if (!MK[k]) return '<td class="tf na">—</td>';
       return `<td class="tf" data-k="${k}"><select data-k="${k}" data-b="sel"><option value="">any</option><option value="1">yes</option><option value="0">no</option></select>` +
         `<div class="now" data-now="${k}"></div></td>`;
     }).join('') + '</tr>';
@@ -1494,7 +1717,7 @@ function fillGrid() {
     const e = state[side][el.dataset.k] || {}, v = e[el.dataset.b];
     el.value = v == null ? '' : String(v);
   });
-  $('grid').querySelectorAll('td.tf').forEach(td => td.classList.toggle('has', active(state[side][td.dataset.k])));
+  $('grid').querySelectorAll('td.tf[data-k]').forEach(td => td.classList.toggle('has', active(state[side][td.dataset.k])));
   $('grid').querySelectorAll('[data-now]').forEach(el => {
     const k = el.dataset.now, v = F[k][N - 1], e = state[side][k];
     el.textContent = 'latest: ' + fmtVal(k, v);
@@ -1655,8 +1878,30 @@ function chart(ST, M) {
       });
     }
   }
+  if ($('showSys').checked && D.sys && D.sys.length) {
+    const d0 = D.dates[RA], d1 = D.dates[RB];
+    SYS_STY.forEach(g => {
+      const ev = D.sys.filter(e => e.d >= d0 && e.d <= d1 && e.lane === g.lane && e.name.startsWith(g.pre));
+      if (!ev.length) return;
+      tr.push({type: 'scatter', mode: 'markers', x: ev.map(e => e.d), y: ev.map(e => e.p), name: `${g.label} (${ev.length})`,
+        legendgroup: 'sys', marker: {symbol: g.sym, size: g.size, color: g.sym.endsWith('-open') ? g.col : g.fill, line: {color: g.col, width: 1.6}},
+        text: ev.map(e => `<b>${esh(e.lane === 'Paper' ? 'System' : e.lane)} · ${esh(e.name)}</b>  ${fmtDate(e.d)} ${e.t}<br>` +
+          `$${e.p.toFixed(2)}${e.ep ? ' · episode ' + esh(e.ep) : ''}` + (e.det ? '<br>' + esh(e.det) : '')),
+        hoverlabel: {align: 'left', bgcolor: '#fff', bordercolor: g.col, font: {size: 11, color: INK}},
+        hovertemplate: '%{text}<extra></extra>'});
+    });
+  }
   tr.push(scaleTrace(xs[0], cap));
   const shapes = [], ann = [];
+  if ($('showSys').checked && D.sys) {
+    const last = D.sys.length ? D.sys[D.sys.length - 1] : null, si = D.sysInfo || {};
+    const txt = si.error ? `Bottom/Top system: unavailable (${esh(si.error)})`
+      : `Bottom/Top system: ${si.holding ? '<b>HOLDING</b>' : 'flat'}` +
+        (last ? ` · last signal ${esh(last.lane === 'Paper' ? 'System' : last.lane)} ${esh(last.name.split(' — ')[0])} ${fmtDate(last.d)} ${last.t}` : '') +
+        (si.start ? ` · hourly data since ${fmtDate(si.start)}` : '');
+    ann.push({x: 0.005, y: 0.995, xref: 'paper', yref: 'paper', text: txt, showarrow: false, xanchor: 'left', yanchor: 'top',
+      bgcolor: 'rgba(255,255,255,0.85)', borderpad: 3, font: {size: 11, color: INK2}});
+  }
   if (D.split <= RB) {
     const x0 = D.dates[Math.max(D.split, RA)];
     shapes.push({type: 'rect', xref: 'x', yref: 'paper', x0, x1: D.dates[RB], y0: 0, y1: 1, fillcolor: '#2a78d6', opacity: 0.05, line: {width: 0}});
@@ -1688,7 +1933,7 @@ function hoverText(i, sid, full) {
   if (!full) return t;
   const used = new Set(ruleKeys(sid)), W = 13, C = 9;
   const row = (n, isBool) => { const ks = D.tfs.map(tf => `${tf.tf}_${n.name}`);
-    const line = esh(padR(n.short, W)) + ks.map(k => padL(fmtVal(k, F[k][i]), C)).join('');
+    const line = esh(padR(n.short, W)) + ks.map(k => padL(MK[k] ? fmtVal(k, F[k][i]) : '—', C)).join('');
     return ks.some(k => used.has(k)) ? `<b>${line}</b>` : line; };
   t += '<br>' + padR('', W) + D.tfs.map(tf => padL(tf.name, C)).join('');
   t += '<br>' + D.numNames.map(n => row(n)).join('<br>');
@@ -1699,14 +1944,14 @@ function detail(i, sid) {
   const used = new Set(ruleKeys(sid)), fired = firedOn(i);
   const row = n => { const ks = D.tfs.map(tf => `${tf.tf}_${n.name}`);
     return `<tr class="${ks.some(k => used.has(k)) ? 'used' : ''}"><td>${esc(n.label)}</td>` +
-      ks.map(k => `<td class="num${used.has(k) ? ' b' : ''}">${fmtVal(k, F[k][i])}</td>`).join('') + '</tr>'; };
+      ks.map(k => `<td class="num${used.has(k) ? ' b' : ''}">${MK[k] ? fmtVal(k, F[k][i]) : '—'}</td>`).join('') + '</tr>'; };
   $('sigDetail').innerHTML = `<h2 style="font-size:14px;margin-top:10px">${fired.map(chip).join('')} ${fmtDate(D.dates[i])} · close $${D.close[i].toFixed(2)}
     <span class="pill">${D.fwdDays.map(n => `${n}D ${pct(D.fwd[String(n)][i])}`).join(' · ')}</span></h2>
     <table class="det"><tr><th>Indicator</th>${D.tfs.map(t => `<th class="num">${t.name}</th>`).join('')}</tr>
     <tr class="sep"><td colspan="${D.tfs.length + 1}">Values</td></tr>${D.numNames.map(row).join('')}
     <tr class="sep"><td colspan="${D.tfs.length + 1}">Yes / no</td></tr>${D.boolNames.map(row).join('')}</table>
     <div class="note">Highlighted rows = fields in the ${esc(SL[sid].label)} rule. Weekly and Monthly are the week-to-date and month-to-date
-    values as they read after this day's close.</div>`;
+    values as they read after this day's close; 1-Hour and 4-Hour are the last candle completed by the close (n/a before hourly data starts).</div>`;
 }
 
 // ---------- heatmap (bins from the values inside the date range) ----------
@@ -1738,9 +1983,12 @@ function heat() {
   const maxB = Math.max(...Object.values(E).map(e => e.length - 1));
   let out = '';
   D.tfs.forEach(t => {
+    if (!D.numNames.some(n => MK[`${t.tf}_${n.name}`])) return;   // e.g. the system column has no number fields
     out += `<tr class="tfh"><td colspan="${maxB + 1}">${t.name}</td></tr>`;
     D.numNames.forEach(n => {
-      const k = `${t.tf}_${n.name}`, edges = E[k], nb = edges.length - 1;
+      const k = `${t.tf}_${n.name}`;
+      if (!MK[k]) return;
+      const edges = E[k], nb = edges.length - 1;
       const base = ctx === 'rule' ? mask(side, k, true) : null;
       const vals = Array.from({length: nb}, () => []), cnt = new Array(nb).fill(0);
       for (let i = RA; i <= RB; i++) {
@@ -1771,7 +2019,9 @@ function heat() {
     '<tr><th></th>' + D.tfs.map(() => '<th style="text-align:center">yes</th><th style="text-align:center">no</th>').join('') + '</tr>';
   D.boolNames.forEach(n => {
     ob += `<tr><td>${n.label}</td>` + D.tfs.map(t => {
-      const k = `${t.tf}_${n.name}`, base = ctx === 'rule' ? mask(side, k, true) : null;
+      const k = `${t.tf}_${n.name}`;
+      if (!MK[k]) return '<td class="na">—</td><td class="na">—</td>';
+      const base = ctx === 'rule' ? mask(side, k, true) : null;
       return [1, 0].map(val => {
         const v = []; let c = 0;
         for (let i = RA; i <= RB; i++) { if ((base && !base[i]) || F[k][i] !== val) continue; c++; const f = D.fwd[h][i]; if (f !== null) v.push(f); }
@@ -1987,7 +2237,7 @@ function postHeight() {
     if ($('period').value !== 'custom' && $('period').value !== 'train') { applyPeriod(); render(); return; }
     $('period').value = 'custom'; applyPeriod(); render(); };
   ['from', 'to'].forEach(id => $(id).addEventListener('change', () => { $('period').value = 'custom'; applyPeriod(); render(); }));
-  ['heatCtx', 'logY', 'showTrips', 'chartPair', 'fullHover'].forEach(id => $(id).addEventListener('change', render));
+  ['heatCtx', 'logY', 'showTrips', 'chartPair', 'fullHover', 'showSys'].forEach(id => $(id).addEventListener('change', render));
   $('tripPair').onchange = () => { $('chartPair').value = $('tripPair').value; render(); };
 
   $('saveBtn').onclick = () => {

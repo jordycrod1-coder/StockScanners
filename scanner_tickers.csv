@@ -1,0 +1,10 @@
+# Tickers for the multi-timeframe buy/sell scanner (one per line).
+# ticker      = Yahoo symbol (TSLA, AMD, NVDA, ...)
+# email_alerts = yes / no  (no = page only, no buy/sell emails)
+# notes       = anything you like, ignored by the scanner
+# The FIRST ticker is the one the dashboard opens on, and its rules file
+# (mtf_signal_rules_TSLA.json) is the starting rules for any ticker that
+# doesn't have its own mtf_signal_rules_<TICKER>.json yet.
+ticker,email_alerts,notes
+TSLA,yes,main
+AMD,yes,testing TSLA's rules

@@ -34,11 +34,13 @@ on:
   # Also started by an outside timer (cron-job.org) through GitHub's API with
   # auto=true, because GitHub runs only a few of the scheduled slots above and
   # often hours late. auto=true runs behave exactly like scheduled ones.
-  # Saving marks.csv on GitHub rebuilds the dashboard right away so your
-  # marks show up (alert emails are NOT re-sent for these rebuilds).
+  # Saving marks.csv, the buy/sell scanner's watchlist (scanner_tickers.csv) or
+  # a rules file exported from a scanner page rebuilds the dashboard right away
+  # (after the close) so the change shows up. Alert emails are NOT re-sent for
+  # these rebuilds.
   push:
     branches: [main]
-    paths: ['marks.csv']
+    paths: ['marks.csv', 'scanner_tickers.csv', 'mtf_signal_rules_*.json']
   workflow_dispatch:
     inputs:
       force:
@@ -250,13 +252,24 @@ jobs:
           BACKTEST_PLOTLY_JS: cdn
         run: python ath_scanner_backtest.py
 
-      - name: Scanner section - Multi-timeframe buy/sell signals backtest (TSLA)
+      # One page per ticker in scanner_tickers.csv (TSLA.html, AMD.html, ...);
+      # the dashboard card opens on the first ticker and has a ticker menu.
+      - name: Scanner section - Multi-timeframe buy/sell signals backtest (watchlist)
         continue-on-error: true
         env:
           BACKTEST_OUTPUT_DIR: site/scanners/mtf-signals-backtest
-          BACKTEST_HTML_NAME: index.html
+          BACKTEST_HTML_NAME: '{ticker}.html'
           BACKTEST_PLOTLY_JS: cdn
-        run: python mtf_signal_scanner.py
+        run: |
+          failed=""
+          for t in $(python mtf_signal_scanner.py --list-tickers | awk '{print $1}'); do
+            echo "::group::Buy/sell scanner: $t"
+            python mtf_signal_scanner.py --ticker "$t" || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::warning::Buy/sell scanner failed for:$failed (check the symbol in scanner_tickers.csv)"
+          fi
 
       # Fundamentals from SEC filings are kept between runs and refreshed
       # weekly per ticker (see ticker_marks.py), so most runs reuse them.
@@ -334,8 +347,9 @@ jobs:
           ALERT_TO: jordycrod1@gmail.com
         run: python scanner_All-Time-High_1.py
 
-  # Buy/sell email alerts from the multi-timeframe indicator scanner (TSLA).
-  # Emails only when the buy and/or sell rule fires on the session's close.
+  # Buy/sell email alerts from the multi-timeframe indicator scanner, for every
+  # ticker in scanner_tickers.csv with email_alerts = yes. Emails only when a
+  # buy and/or sell rule fires on the session's close (one email per ticker).
   Scanner_MTF-Buy-Sell-Signals:
     needs: [check, deploy-pages]
     if: needs.check.outputs.run == 'true' && github.event_name != 'push'
@@ -347,9 +361,19 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -r requirements.txt
-      - name: Run multi-timeframe buy/sell signal scanner
+      - name: Run multi-timeframe buy/sell signal scanner (watchlist)
         env:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
           ALERT_TO: jordycrod1@gmail.com
-        run: python mtf_signal_scanner.py --alert
+        run: |
+          failed=""
+          for t in $(python mtf_signal_scanner.py --list-tickers | awk '$2 == "yes" {print $1}'); do
+            echo "::group::Alerts: $t"
+            python mtf_signal_scanner.py --ticker "$t" --alert || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Alert check failed for:$failed"
+            exit 1
+          fi

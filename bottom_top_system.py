@@ -1,16 +1,18 @@
 """
 Bottom/Top stochastic system (signal logic only) for the TSLA buy/sell scanner.
 
-The signal engine below is copied VERBATIM from the Alpaca paper trader's
-trader.py (SIGNAL LAYER: candle building, slow stochastic 14,3,3, RSI 14,
-4H EMA20, daily swing lows, Bottom lane, Top lane, paper-position exits), so
-the scanner chart and filters show exactly what the trader acts on. Only the
-data feed differs: bars come from the scanner's yfinance download instead of
-the trader's direct Yahoo chart request (same Yahoo source, same 60-minute
-bars, regular session only).
+The signal engine below is the Alpaca paper trader's trader.py SIGNAL LAYER
+(candle building, slow stochastic 14,3,3, RSI 14, 4H EMA20, daily swing lows,
+Bottom lane, Top lane, paper-position exits), with one change: its fixed
+numbers (20/80 levels, 6-candle windows, 2% support band, ...) are read from
+SYSTEM_DEFAULTS / a params dict so they can be adjusted on the scanner page.
+With the defaults it gives exactly trader.py's signals (checked against the
+verbatim copy). The scanner page runs a JavaScript copy of this same engine
+(SYS_ENGINE_JS in mtf_signal_scanner.py) for live editing; change both together.
 
-If you change the rules in trader.py, copy the same change here (everything
-between the two "COPIED FROM trader.py" markers).
+Data feed: bars come from the scanner's yfinance download instead of the
+trader's direct Yahoo chart request (same Yahoo source, same 60-minute bars,
+regular session only).
 
 No orders, no keys, no Alpaca: this module only replays signals.
 """
@@ -26,7 +28,48 @@ import pandas as pd
 
 CT = ZoneInfo("America/Chicago")
 
-# ---------------------------------------------------------------- COPIED FROM trader.py (start)
+# Adjustable settings. Defaults = trader.py exactly.
+SYSTEM_DEFAULTS = {
+    "stoch_period": 14,      # slow stochastic lookback (1H and 4H)
+    "stoch_smooth": 3,       # %K and %D smoothing
+    "rsi_period": 14,        # 1H RSI used for the Top divergence
+    "ema_period": 20,        # 4H EMA for the trend exit
+    "oversold": 20.0,        # 4H %K at or below = washout (Bottom lane)
+    "overbought": 80.0,        # 4H %K at or above = hot (Top lane, exit arming)
+    "washout_min": 3,        # washout 4H candles before Support Held can fire
+    "support_pct": 2.0,      # 1H low within this % of a daily swing low
+    "close_top_pct": 75.0,     # Support Held 1H candle closes in the top (100-this)% of its range
+    "swing_sessions": 60,    # daily swing lows looked up over this many sessions
+    "swing_wing": 3,         # a swing low is the lowest of +/- this many sessions
+    "post_cross_window": 6,  # 4H candles after a cross that a failure can still fire
+    "div_hot_min": 3,        # hot 4H candles before Extended Divergence can fire
+    "div_rsi_points": 3.0,   # 1H RSI must be this many points below the prior high's RSI
+    "cross_hot_min": 6,      # hot 4H candles needed for an Extended Cross
+    "ema_closes": 2,         # consecutive 4H closes below the EMA for the trend exit
+    "entry_support": True,   # enter on Support Held
+    "entry_cross": True,     # enter on Stochastic Cross
+    "exit_failed": True,     # exit on Failed (early stop)
+    "exit_divergence": True, # exit on Top Extended Divergence
+    "exit_top_cross": True,  # exit on Top Extended Cross
+    "exit_stoch_down": True, # exit on 4H Stochastic Cross Down (armed at overbought)
+    "exit_ema": True,        # exit on 4H EMA trend loss
+}
+
+
+def system_params(overrides=None) -> dict:
+    """Defaults + valid overrides (unknown keys ignored, types follow the defaults)."""
+    p = dict(SYSTEM_DEFAULTS)
+    for k, v in (overrides or {}).items():
+        if k not in p or v is None:
+            continue
+        d = SYSTEM_DEFAULTS[k]
+        try:
+            p[k] = bool(v) if isinstance(d, bool) else type(d)(v)
+        except (TypeError, ValueError):
+            pass
+    return p
+
+# ---------------------------------------------------------------- FROM trader.py (start; thresholds -> self.p)
 VALID_1H_STARTS = {(8, 30), (9, 30), (10, 30), (11, 30),
                    (12, 30), (13, 30), (14, 30)}
 
@@ -267,8 +310,9 @@ class Engine:
     exactly as the spec requires.
     """
 
-    def __init__(self, candles_1h, candles_4h, daily):
+    def __init__(self, candles_1h, candles_4h, daily, params=None):
         self.c1, self.c4, self.daily = candles_1h, candles_4h, daily
+        self.p = system_params(params)
         self.signals: list[Signal] = []
         self.trades: list[Trade] = []
         self.bottom: BottomEpisode | None = None
@@ -335,6 +379,9 @@ class Engine:
             self._prev_4h = c4
 
         # ---- paper position: exits first, then a fresh entry -------------
+        if entry and not self.p[{"Support Held": "entry_support",
+                                 "Stochastic Cross": "entry_cross"}[entry[0]]]:
+            entry = None
         if self.position and exit_reasons:
             self._close_position(when, exit_price, exit_reasons)
         if entry and self.position is None:
@@ -371,17 +418,17 @@ class Engine:
             # of a prior 60-session daily swing low, it closes green in the
             # top quartile of its range, and it does NOT close below that
             # support (support-close fix). Once per episode.
-            if ep.support_held is None and ep.washout_count >= 3 \
+            if ep.support_held is None and ep.washout_count >= self.p["washout_min"] \
                     and ep.third_washout_end is not None \
                     and c1.end > ep.third_washout_end \
                     and c1.c > c1.o \
-                    and c1.c >= c1.l + 0.75 * (c1.h - c1.l):
+                    and c1.c >= c1.l + self.p["close_top_pct"] / 100 * (c1.h - c1.l):
                 # The recorded support is the NEAREST swing low the 1H low
                 # landed on (Dec 11, 2026: low $344.33 = November's swing
                 # low exactly, not the $345.88 level also within 2%).
                 for level in sorted(ep.support_levels,
                                     key=lambda s: abs(c1.l - s)):
-                    if abs(c1.l - level) / level <= 0.02 and c1.c >= level:
+                    if abs(c1.l - level) / level <= self.p["support_pct"] / 100 and c1.c >= level:
                         ep.support_held = {"time": c1.end, "price": c1.c,
                                            "level": level}
                         self.emit(c1.end, "Bottom", "Support Held", c1.c, ep.eid,
@@ -399,7 +446,7 @@ class Engine:
                 self.emit(c1.end, "Bottom", "Failed", c1.c, ep.eid,
                           f"pre-cross: 1H close below support "
                           f"${ep.support_held['level']:.2f}")
-                if self.position and self.position.episode == ep.eid:
+                if self.position and self.position.episode == ep.eid and self.p["exit_failed"]:
                     reasons, price = ["Failed early stop"], c1.c
         else:
             # Failed (post-cross, price leg): within the 6 completed 4H
@@ -409,7 +456,7 @@ class Engine:
                 self.emit(c1.end, "Bottom", "Failed", c1.c, ep.eid,
                           f"post-cross: 1H close below episode low "
                           f"${ep.episode_low:.2f}")
-                if self.position and self.position.episode == ep.eid:
+                if self.position and self.position.episode == ep.eid and self.p["exit_failed"]:
                     reasons, price = ["Failed early stop"], c1.c
         return entry, reasons, price
 
@@ -420,10 +467,10 @@ class Engine:
 
         if ep is not None and not ep.closed:
             if not ep.crossed:
-                if c4.k <= 20:
+                if c4.k <= self.p["oversold"]:
                     ep.washout_count += 1
                     ep.lowest_k = min(ep.lowest_k, c4.k)
-                    if ep.washout_count == 3:
+                    if ep.washout_count == self.p["washout_min"]:
                         ep.third_washout_end = c4.end
                     if c4.l < ep.episode_low:
                         ep.episode_low, ep.episode_low_time = c4.l, c4.end
@@ -440,30 +487,35 @@ class Engine:
                     entry = ("Stochastic Cross", c4.c, ep.eid)
             else:
                 # Post-cross failure (%K leg) / expiry, 6-candle window.
-                if idx <= ep.cross_index + 6 and c4.k <= 20:
+                W = self.p["post_cross_window"]
+                if idx <= ep.cross_index + W and c4.k <= self.p["oversold"]:
                     ep.closed = True
                     self.emit(c4.end, "Bottom", "Failed", c4.c, ep.eid,
-                              f"post-cross: 4H %K back to {c4.k:.1f} (<=20)")
-                    if self.position and self.position.episode == ep.eid:
+                              f"post-cross: 4H %K back to {c4.k:.1f} (<={self.p['oversold']:g})")
+                    if self.position and self.position.episode == ep.eid and self.p["exit_failed"]:
                         reasons, price = ["Failed early stop"], c4.c
-                elif idx >= ep.cross_index + 6:
+                elif idx >= ep.cross_index + W:
                     ep.closed = True  # expiry: silent by design
 
         # Watch: %K crosses to <=20 with no episode open. Opens the episode.
         if (self.bottom is None or self.bottom.closed) \
-                and c4.k <= 20 and prev.k > 20:
+                and c4.k <= self.p["oversold"] and prev.k > self.p["oversold"]:
             self._b_seq += 1
-            levels = daily_swing_lows(self.daily, c4.end.date())
+            levels = daily_swing_lows(self.daily, c4.end.date(),
+                                      self.p["swing_sessions"], self.p["swing_wing"])
             self.bottom = BottomEpisode(
                 eid=f"B{self._b_seq:02d}", watch_end=c4.end,
                 support_levels=levels, lowest_k=c4.k,
                 episode_low=c4.l, episode_low_time=c4.end)
+            if self.p["washout_min"] <= 1:
+                self.bottom.third_washout_end = c4.end
             nearest = min(levels, key=lambda s: abs(s - c4.c), default=None)
             ctx = (f"nearest prior swing low ${nearest:.2f} "
                    f"({100 * (nearest / c4.c - 1):+.1f}%)" if nearest
-                   else "no prior swing low in 60 sessions")
+                   else f"no prior swing low in {self.p['swing_sessions']} sessions")
+            sp = f"{self.p['stoch_period']},{self.p['stoch_smooth']},{self.p['stoch_smooth']}"
             self.emit(c4.end, "Bottom", "Watch", c4.c, self.bottom.eid,
-                      f"%K {c4.k:.1f} %D {c4.d:.1f} (slow 14,3,3); {ctx}; "
+                      f"%K {c4.k:.1f} %D {c4.d:.1f} (slow {sp}); {ctx}; "
                       f"heads-up, not a bottom, not an entry")
         return entry, reasons, price
 
@@ -487,17 +539,17 @@ class Engine:
         # a 1H candle prints a new episode high with RSI(14) more than 3
         # points below the RSI at the prior episode-high candle.
         if c1.h > ep.episode_high:
-            if not ep.divergence_fired and ep.hot_count >= 3 \
+            if not ep.divergence_fired and ep.hot_count >= self.p["div_hot_min"] \
                     and ep.third_hot_end is not None \
                     and c1.end > ep.third_hot_end \
                     and c1.rsi is not None and ep.rsi_at_high is not None \
-                    and c1.rsi < ep.rsi_at_high - 3:
+                    and c1.rsi < ep.rsi_at_high - self.p["div_rsi_points"]:
                 ep.divergence_fired = True
                 self.emit(c1.end, "Top", "Extended Divergence", c1.c, ep.eid,
                           f"new high ${c1.h:.2f}, 1H RSI {c1.rsi:.1f} vs "
                           f"{ep.rsi_at_high:.1f} at prior high; risk heads-up, "
                           f"not a top call")
-                if self.position:
+                if self.position and self.p["exit_divergence"]:
                     reasons, price = ["Top Extended Divergence"], c1.c
             ep.episode_high, ep.episode_high_time = c1.h, c1.end
             ep.rsi_at_high = c1.rsi
@@ -510,10 +562,10 @@ class Engine:
 
         if ep is not None and not ep.closed:
             if not ep.crossed:
-                if c4.k >= 80:
+                if c4.k >= self.p["overbought"]:
                     ep.hot_count += 1
                     ep.highest_k = max(ep.highest_k, c4.k)
-                    if ep.hot_count == 3:
+                    if ep.hot_count == self.p["div_hot_min"]:
                         ep.third_hot_end = c4.end
                     if c4.h > ep.episode_high:
                         ep.episode_high, ep.episode_high_time = c4.h, c4.end
@@ -521,30 +573,34 @@ class Engine:
                     # %K crosses below 80. Extended Cross only if the
                     # episode reached 6+ hot candles; shorter episodes
                     # close silently — that silence is the design.
-                    if ep.hot_count >= 6:
+                    if ep.hot_count >= self.p["cross_hot_min"]:
                         ep.crossed, ep.cross_index = True, idx
                         self.emit(c4.end, "Top", "Extended Cross", c4.c, ep.eid,
                                   f"%K {prev.k:.1f}->{c4.k:.1f} after "
                                   f"{ep.hot_count} hot candles, episode high "
                                   f"${ep.episode_high:.2f}")
-                        if self.position:
+                        if self.position and self.p["exit_top_cross"]:
                             reasons, price = ["Top Extended Cross"], c4.c
                     else:
                         ep.closed = True
             else:
-                if idx <= ep.cross_index + 6 and c4.k >= 80:
+                W = self.p["post_cross_window"]
+                if idx <= ep.cross_index + W and c4.k >= self.p["overbought"]:
                     ep.closed = True
                     self.emit(c4.end, "Top", "Failed", c4.c, ep.eid,
-                              f"4H %K back to {c4.k:.1f} (>=80)")
-                elif idx >= ep.cross_index + 6:
+                              f"4H %K back to {c4.k:.1f} (>={self.p['overbought']:g})")
+                elif idx >= ep.cross_index + W:
                     ep.closed = True  # expiry: silent
 
         # Silent arming: a fresh %K >= 80 episode. Never alerts by itself.
-        if (self.top is None or self.top.closed) and c4.k >= 80 and prev.k < 80:
+        if (self.top is None or self.top.closed) and c4.k >= self.p["overbought"] \
+                and prev.k < self.p["overbought"]:
             self._t_seq += 1
             self.top = TopEpisode(eid=f"T{self._t_seq:02d}", start=c4.start,
                                   hot_count=1, highest_k=c4.k,
                                   episode_high=c4.h, episode_high_time=c4.end)
+            if self.p["div_hot_min"] <= 1:
+                self.top.third_hot_end = c4.end
             # Seed episode high + its RSI from the 1H candles inside that
             # first hot 4H candle (they completed before arming was known).
             for c1 in self.c1:
@@ -563,16 +619,17 @@ class Engine:
 
         # Arming for the 4H Stochastic Cross Down: a completed 4H candle
         # after entry closing %K >= 80; the cross candle itself counts.
-        if c4.k >= 80:
+        if c4.k >= self.p["overbought"]:
             pos.stoch_armed = True
         if pos.k_peak is None or c4.k > pos.k_peak:
             pos.k_peak, pos.k_peak_time = c4.k, c4.end
         # Exit: first completed 4H candle with %K below %D after a candle
         # with %K at or above %D. No waiting for %K below 80.
-        if pos.stoch_armed and prev.k is not None and prev.d is not None \
-                and c4.d is not None and prev.k >= prev.d and c4.k < c4.d:
+        if self.p["exit_stoch_down"] and pos.stoch_armed and prev.k is not None \
+                and prev.d is not None and c4.d is not None and prev.k >= prev.d and c4.k < c4.d:
+            sp = f"{self.p['stoch_period']},{self.p['stoch_smooth']},{self.p['stoch_smooth']}"
             reasons.append("4H Stochastic Cross Down — %K below %D "
-                           "(slow 14,3,3, armed at %K >=80)")
+                           f"(slow {sp}, armed at %K >={self.p['overbought']:g})")
 
         # Trend exit: two consecutive completed 4H closes below the 4H
         # EMA20, armed only after a close above it since entry.
@@ -581,11 +638,11 @@ class Engine:
                 pos.ema_armed, pos.closes_below_ema = True, 0
             elif c4.c < c4.ema20 and pos.ema_armed:
                 pos.closes_below_ema += 1
-                if pos.closes_below_ema >= 2:
-                    reasons.append("4H EMA20 lost, 2 closes")
+                if pos.closes_below_ema >= self.p["ema_closes"] and self.p["exit_ema"]:
+                    reasons.append(f"4H EMA{self.p['ema_period']} lost, {self.p['ema_closes']} closes")
         return reasons
 
-# ---------------------------------------------------------------- COPIED FROM trader.py (end)
+# ---------------------------------------------------------------- FROM trader.py (end)
 
 
 def bars_from_df(df: pd.DataFrame) -> list[dict]:
@@ -614,18 +671,30 @@ def daily_bars_from_df(df: pd.DataFrame) -> list[dict]:
     return out
 
 
+def page_data(candles_1h, candles_4h, daily: pd.DataFrame) -> dict:
+    """Candles + daily lows for the JavaScript engine on the scanner page."""
+    f = lambda t: t.strftime("%Y-%m-%d %H:%M")
+    row = lambda c: [f(c.start), f(c.end), c.o, c.h, c.l, c.c]
+    first = candles_1h[0].start.date() if candles_1h else None
+    dl = [[f"{pd.Timestamp(d):%Y-%m-%d}", float(r["Low"])] for d, r in daily.iterrows()
+          if pd.notna(r["Low"]) and (first is None or (first - pd.Timestamp(d).date()).days <= 200)]
+    return {"c1": [row(c) for c in candles_1h], "c4": [row(c) for c in candles_4h], "daily": dl}
+
+
 def run_system(bars60: pd.DataFrame, daily: pd.DataFrame, now: dt.datetime | None = None,
-               stoch_period: int = 14, stoch_smooth: int = 3, ema_period: int = 20):
-    """Replay the system exactly as trader.py's evaluate_stochastic_top_bottom does.
+               params: dict | None = None):
+    """Replay the system as trader.py's evaluate_stochastic_top_bottom does
+    (with `params` = None it is exactly trader.py's settings).
 
     Returns (signals, trades, candles_1h, candles_4h, open_position_or_None).
     """
     now = now or dt.datetime.now(CT)
+    P = system_params(params)
     candles_1h, candles_4h = build_candles(bars_from_df(bars60), now)
-    add_stochastic(candles_1h, stoch_period, stoch_smooth)
-    add_rsi(candles_1h)
-    add_stochastic(candles_4h, stoch_period, stoch_smooth)
-    add_ema(candles_4h, ema_period)
-    engine = Engine(candles_1h, candles_4h, daily_bars_from_df(daily))
+    add_stochastic(candles_1h, P["stoch_period"], P["stoch_smooth"])
+    add_rsi(candles_1h, P["rsi_period"])
+    add_stochastic(candles_4h, P["stoch_period"], P["stoch_smooth"])
+    add_ema(candles_4h, P["ema_period"])
+    engine = Engine(candles_1h, candles_4h, daily_bars_from_df(daily), P)
     engine.run()
     return engine.signals, engine.trades, candles_1h, candles_4h, engine.position

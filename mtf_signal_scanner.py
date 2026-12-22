@@ -48,7 +48,7 @@ close; 4H = 8:30-12:30 and 12:30-3:00). A day's 1H/4H value is the reading of
 the last candle that completed by that day's close. Yahoo only serves about
 2 years of hourly data, so 1H/4H filters are blank (n/a, never pass) before then.
 
-Bottom/Top system (from the Alpaca paper trader, bottom_top_system.py)
+Bottom/Top system (from the Alpaca paper trader, bottom_top_system.py + sys_engine.js)
 -----------------------------------------------------------------------
 The trader's signals are replayed on the same hourly data and shown as markers
 on the price chart (Watch, Support Held, Stochastic Cross, Failed, Extended
@@ -84,20 +84,36 @@ rules. "Export rules" downloads mtf_signal_rules_<TICKER>.json. Put that file ne
 to this script and the scanner uses those rules for the report's starting filters
 and for email alerts (it wins over the BUY_RULE / SELL_RULE settings below).
 
+Several tickers (watchlist)
+---------------------------
+scanner_tickers.csv lists the tickers (one per line, with email_alerts yes/no).
+The workflow builds one page per ticker (TSLA.html, AMD.html, ...) and emails each
+ticker's alerts. Each ticker uses its own mtf_signal_rules_<TICKER>.json; a ticker
+without one starts from the FIRST watchlist ticker's rules file. To give it its own
+rules, change them on its page, Export rules, and upload the file to the repo.
+
+Bottom/Top system settings
+--------------------------
+The system's numbers (stochastic 14/3, 20/80 levels, EMA 20, 6-candle windows, ...)
+are editable on the page; the page re-runs the system live (sys_engine.js, a copy
+of bottom_top_system.py's engine). Export rules saves them in the rules file's
+"system" section, which the emails and future builds use. Defaults = trader.py.
+
 Alerts
 ------
   python mtf_signal_scanner.py                 -> builds the report + CSV (no email)
   python mtf_signal_scanner.py --ticker NVDA   -> same for another ticker
   python mtf_signal_scanner.py --alert         -> checks today's bar and emails an
                                                   alert when any rule fires
+  python mtf_signal_scanner.py --list-tickers  -> prints the watchlist
 Email uses EMAIL_USER / EMAIL_PASS / ALERT_TO (same secrets as the ATH scanner).
 
 Suggested rules are recomputed on every run from the latest OPTIMIZER_YEARS (5)
 years of data, so they adapt to whichever ticker you run.
 
 Outputs (written next to this script unless BACKTEST_OUTPUT_DIR is set):
-  mtf_signal_report.html - open in any browser
-  mtf_signal_days.csv    - every day with all indicators, forward returns, and
+  mtf_signal_report_<TICKER>.html - open in any browser
+  mtf_signal_days_<TICKER>.csv    - every day with all indicators, forward returns, and
                            Buy_Signal / Buy2_Signal / Sell_Signal / Sell2_Signal flags
 
 Requires: pip install yfinance pandas numpy plotly
@@ -166,6 +182,10 @@ SELL_RULE_2 = "auto"
 # Rules saved from the report ("Export rules"). When this file exists it overrides
 # the four settings above. {ticker} is replaced with the ticker symbol.
 RULES_FILE = os.environ.get("SIGNAL_RULES_FILE", "mtf_signal_rules_{ticker}.json")
+# Watchlist: one ticker per line (see the file). The first ticker is the one the dashboard opens on,
+# and its rules file is the starting point for any ticker that doesn't have its own rules file yet.
+WATCHLIST_FILE = os.environ.get("SCANNER_TICKERS_FILE", "scanner_tickers.csv")
+DEFAULT_RULES_TICKER = "TSLA"     # used if the watchlist file is missing
 
 # "every" = email every day the rule is true; "new" = only the first day of a streak
 ALERT_MODE = "every"
@@ -214,8 +234,43 @@ else:
         OUT_DIR = Path(__file__).resolve().parent
     except NameError:
         OUT_DIR = Path.cwd()
-HTML_OUT = OUT_DIR / os.environ.get("BACKTEST_HTML_NAME", "mtf_signal_report.html")
-CSV_OUT = OUT_DIR / "mtf_signal_days.csv"
+HTML_NAME = os.environ.get("BACKTEST_HTML_NAME", "mtf_signal_report_{ticker}.html")
+
+
+def html_out():
+    return OUT_DIR / HTML_NAME.replace("{ticker}", TICKER)
+
+
+def csv_out():
+    return OUT_DIR / f"mtf_signal_days_{TICKER}.csv"
+
+
+def _here(name):
+    p = Path(name)
+    if not p.is_absolute():
+        try:
+            p = Path(__file__).resolve().parent / p
+        except NameError:
+            p = Path.cwd() / p
+    return p
+
+
+def load_watchlist():
+    """[{ticker, alerts}] from scanner_tickers.csv (columns: ticker, email_alerts, notes)."""
+    p = _here(WATCHLIST_FILE)
+    out = []
+    if p.exists():
+        import csv
+        rows = [r for r in csv.reader(line for line in p.read_text(encoding="utf-8-sig").splitlines()
+                                      if line.strip() and not line.lstrip().startswith("#"))]
+        for r in rows:
+            t = (r[0] if r else "").strip().upper()
+            if not t or t == "TICKER" or not all(ch.isalnum() or ch in ".-^=" for ch in t):
+                continue
+            alerts = (r[1].strip().lower() if len(r) > 1 and r[1].strip() else "yes") not in ("no", "n", "false", "0", "off")
+            if t not in [x["ticker"] for x in out]:
+                out.append({"ticker": t, "alerts": alerts})
+    return out or [{"ticker": DEFAULT_RULES_TICKER, "alerts": True}]
 
 SCANNER_ORDER = 20           # after the ATH backtest (10)
 
@@ -861,7 +916,7 @@ def load_hourly(ticker):
     return df[~df.index.duplicated(keep="last")].dropna(subset=["Close"]).sort_index()
 
 
-SYSTEM = {"signals": [], "trades": [], "start": None, "open": None, "error": None}
+SYSTEM = {"signals": [], "trades": [], "start": None, "open": None, "error": None, "params": None, "page": None}
 
 
 def prepare_intraday(daily_raw):
@@ -872,8 +927,14 @@ def prepare_intraday(daily_raw):
         bars = load_hourly(TICKER)
         if bars is None:
             raise ValueError("no hourly data returned")
+        bars = bars.round(4)     # same prices the page's live engine gets, so both give the same signals
         now = datetime.now(ZoneInfo("America/Chicago"))
-        signals, trades, c1, c4, pos = bts.run_system(bars, daily_raw.tail(1300), now)
+        params = bts.system_params(RULES_INFO.get("system"))
+        changed = {k: v for k, v in params.items() if v != bts.SYSTEM_DEFAULTS[k]}
+        print("Bottom/Top system settings: " + (", ".join(f"{k}={v}" for k, v in changed.items())
+                                                  if changed else "trader.py defaults"))
+        daily_tail = daily_raw.tail(1300)
+        signals, trades, c1, c4, pos = bts.run_system(bars, daily_tail, now, params)
         out = {"H1": candles_frame(c1), "H4": candles_frame(c4)}
         try:
             bench = load_hourly(BENCHMARK)
@@ -887,7 +948,8 @@ def prepare_intraday(daily_raw):
                 out[tf]["Bench"] = np.nan
         ready = [c.end for c in c4 if c.k is not None]
         start = pd.Timestamp(ready[0].date()) if ready else None
-        SYSTEM.update(signals=signals, trades=trades, start=start, open=pos)
+        SYSTEM.update(signals=signals, trades=trades, start=start, open=pos, params=params,
+                      page=bts.page_data(c1, c4, daily_tail))
         print(f"Hourly data: {len(c1)} completed 1H / {len(c4)} completed 4H candles "
               f"({c1[0].end:%Y-%m-%d} to {c1[-1].end:%Y-%m-%d %H:%M} CT). Bottom/Top system: "
               f"{len(signals)} signals, {len(trades)} closed trades, "
@@ -906,6 +968,7 @@ def prepare():
         daily_raw = load_daily(TICKER, adjust=False)
     except (SystemExit, Exception):
         daily_raw = daily
+    saved, saved_path, saved_names = load_rules_file()
     intraday, system = prepare_intraday(daily_raw)
     hist = build_history(daily, intraday, system)
     valid = hist[CORE_KEYS].notna().all(axis=1)
@@ -936,7 +999,6 @@ def prepare():
                               cands=cands, with_singles=False)
             suggest[h][f"{side}1"], suggest[h][f"{side}2"] = first, second
 
-    saved, saved_path, saved_names = load_rules_file()
     rules = {}
     for slot, lab, _, var, col in SLOTS:
         if saved is not None and slot in saved:
@@ -963,17 +1025,13 @@ def prepare():
     return win, opt_start, split_date, suggest, rules
 
 
-def rules_path():
-    p = Path(RULES_FILE.replace("{ticker}", TICKER))
-    if not p.is_absolute():
-        try:
-            p = Path(__file__).resolve().parent / p
-        except NameError:
-            p = Path.cwd() / p
-    return p
+def rules_path(ticker=None):
+    return _here(RULES_FILE.replace("{ticker}", ticker or TICKER))
 
 
-RULES_INFO = {"found": False, "file": None, "exported": None}
+# found: a rules file was used; file: the file used; own: this ticker's own file name;
+# copied_from: ticker whose rules were used because this ticker has no file yet; system: its system settings
+RULES_INFO = {"found": False, "file": None, "own": None, "copied_from": None, "exported": None, "system": {}}
 
 
 def _norm_rule(rule):
@@ -1021,11 +1079,20 @@ def load_rules_file():
     "names" block (written by newer reports), else matched against its saved library.
     """
     p = rules_path()
+    RULES_INFO.update(own=p.name)
+    copied = None
     if not p.exists():
-        print(f"No rules file at {p}: slots fall back to the script settings / optimizer suggestions.")
-        return None, p, {}
+        base = load_watchlist()[0]["ticker"]
+        alt = rules_path(base)
+        if base != TICKER and alt.exists():
+            print(f"No rules file for {TICKER} yet ({p.name}): starting from {base}'s rules ({alt.name}). "
+                  f"Export {TICKER}'s own rules from its report page to change them.")
+            p, copied = alt, base
+        else:
+            print(f"No rules file at {p}: slots fall back to the script settings / optimizer suggestions.")
+            return None, p, {}
     data = json.loads(p.read_text(encoding="utf-8"))
-    if data.get("ticker") and data["ticker"].upper() != TICKER.upper():
+    if not copied and data.get("ticker") and data["ticker"].upper() != TICKER.upper():
         print(f"Note: {p.name} was saved from the {data['ticker']} report; using it for {TICKER} anyway.")
     rules = {k: v for k, v in (data.get("rules") or {}).items() if k in SLOT_LABEL}
     saved_names = data.get("names") or {}
@@ -1035,7 +1102,8 @@ def load_rules_file():
             continue
         kind = "buy" if slot.startswith("buy") else "sell"
         names[slot] = saved_names.get(slot) or template_name(rules[slot], kind, data.get("library"))
-    RULES_INFO.update(found=True, file=p.name, exported=data.get("saved"))
+    RULES_INFO.update(found=True, file=p.name, copied_from=copied, exported=data.get("saved"),
+                      system=data.get("system") or {})
     print(f"Using saved rules from {p.name}: " +
           (", ".join(f"{SLOT_LABEL[k]} = {names[k]}" for k in rules) or "none"))
     return rules, p, names
@@ -1129,6 +1197,11 @@ def run_alerts(win, suggest, rules, split_date, force=False):
         lines.append(f"  {lab:<7} {r['name']}  [{SOURCE_TEXT[r['source']]}]  today: {state}")
     if RULES_INFO["found"]:
         lines.append(f"  (rules file {RULES_INFO['file']}, exported {RULES_INFO['exported'] or 'n/a'})")
+    if RULES_INFO.get("copied_from"):
+        lines.append(f"  ({TICKER} has no rules file of its own yet, so these are {RULES_INFO['copied_from']}'s rules.)")
+    if SYSTEM.get("params") and bts is not None:
+        ch = {k: v for k, v in SYSTEM["params"].items() if v != bts.SYSTEM_DEFAULTS[k]}
+        lines.append("  Bottom/Top system settings: " + (", ".join(f"{k}={v}" for k, v in ch.items()) if ch else "trader.py defaults"))
     tfs = [tf for tf, _, _ in TIMEFRAMES if tf != "S"]
     lines += ["", "Today's readings (" + " / ".join(TF_NAME[tf] for tf in tfs) + "):"]
     for name, lab, *_ in NUM_FIELDS:
@@ -1171,42 +1244,6 @@ def build_report(win, opt_start, split_date, suggest, rules):
                 meta.append({"k": f"{tf}_{name}", "tf": tf, "tfName": tfname, "name": name, "label": lab,
                              "kind": "bool"})
 
-    # Bottom/Top system round trips (closed trades + the open position, if any)
-    pos_of = {d: i for i, d in enumerate(win.index)}
-    def day_pos(t):
-        d = pd.Timestamp(t.date())
-        return pos_of.get(d, int(win.index.searchsorted(d)))
-    sys_trades = []
-    for t in SYSTEM["trades"]:
-        sys_trades.append({"ed": f"{t.entry_time:%Y-%m-%d}", "et": t.entry_time.strftime("%H:%M"),
-                           "sig": t.entry_signal, "ep": round(float(t.entry_price), 2),
-                           "xd": f"{t.exit_time:%Y-%m-%d}", "xt": t.exit_time.strftime("%H:%M"),
-                           "why": t.exit_reason, "xp": round(float(t.exit_price), 2),
-                           "pct": round(float(t.pct), 2), "days": day_pos(t.exit_time) - day_pos(t.entry_time),
-                           "peak": round(float(t.peak), 2) if t.peak else None,
-                           "give": round(float(t.giveback), 2), "epi": t.episode, "open": False})
-    pos = SYSTEM["open"]
-    if pos is not None:
-        lc, ld = float(win["Close"].iloc[-1]), win.index[-1]
-        sys_trades.append({"ed": f"{pos.entry_time:%Y-%m-%d}", "et": pos.entry_time.strftime("%H:%M"),
-                           "sig": pos.entry_signal, "ep": round(float(pos.entry_price), 2),
-                           "xd": f"{ld:%Y-%m-%d}", "xt": "", "why": "still open (last close)", "xp": round(lc, 2),
-                           "pct": round(100 * (lc / pos.entry_price - 1), 2),
-                           "days": len(win.index) - 1 - day_pos(pos.entry_time),
-                           "peak": round(float(pos.peak), 2) if pos.peak else None,
-                           "give": round(100 * (lc / pos.peak - 1), 2) if pos.peak else 0.0,
-                           "epi": pos.episode, "open": True})
-
-    # Bottom/Top system events for the chart markers (inside the report window)
-    sys_events = []
-    lo = win.index.min()
-    for sig in SYSTEM["signals"]:
-        d = pd.Timestamp(sig.time.date())
-        if d < lo:
-            continue
-        sys_events.append({"d": f"{d:%Y-%m-%d}", "t": sig.time.strftime("%H:%M CT"), "lane": sig.lane,
-                           "name": sig.name, "p": round(float(sig.price), 2), "ep": sig.episode,
-                           "det": sig.detail})
 
     feats = {}
     for k in ALL_KEYS:
@@ -1237,14 +1274,19 @@ def build_report(win, opt_start, split_date, suggest, rules):
         "tfs": [{"tf": tf, "name": name} for tf, name, _ in TIMEFRAMES],
         "numNames": [{"name": n, "label": lab, "step": s, "short": SHORT.get(n, n)} for n, lab, s, _ in NUM_FIELDS],
         "boolNames": [{"name": n, "label": lab, "short": SHORT.get(n, n)} for n, lab in ALL_BOOL_FIELDS],
-        "sys": sys_events,
-        "sysTrades": sys_trades,
+        "sysData": SYSTEM["page"],
+        "sysParams": SYSTEM["params"] or (bts.system_params(RULES_INFO.get("system")) if bts else {}),
+        "sysEvents": [[f, lane, pre] for f, _, (lane, pre) in SYS_EVENTS],
+        "tickers": [w["ticker"] for w in load_watchlist()],
+        "watchFile": WATCHLIST_FILE,
+        "pagePattern": HTML_NAME,
         "sysInfo": {"start": None if SYSTEM["start"] is None else f"{SYSTEM['start']:%Y-%m-%d}",
                     "trades": len(SYSTEM["trades"]), "holding": bool(SYSTEM["open"]), "error": SYSTEM["error"]},
         "bench": BENCHMARK,
         "slots": [{"id": s, "label": lab, "dir": d, "var": var} for s, lab, d, var, _ in SLOTS],
         "rules": {s: {"conds": rules[s]["conds"], "source": rules[s]["source"], "name": rules[s]["name"]} for s in rules},
         "rulesFile": {"found": RULES_INFO["found"], "file": RULES_INFO["file"] or rules_path().name,
+                      "own": rules_path().name, "copiedFrom": RULES_INFO["copied_from"],
                       "exported": RULES_INFO["exported"]},
         "suggest": {str(h): {s: sug(g) for s, g in by_slot.items()} for h, by_slot in suggest.items()},
         "opt": {"minDays": MIN_SIGNAL_DAYS, "minEp": MIN_EPISODES, "maxConds": MAX_RULE_CONDITIONS,
@@ -1258,25 +1300,58 @@ def build_report(win, opt_start, split_date, suggest, rules):
     html = (PAGE_TEMPLATE
             .replace("__TICKER__", TICKER)
             .replace("__PERIOD__", f"{start:%b %d, %Y} → {end:%b %d, %Y}")
-            .replace("__CSV__", CSV_OUT.name)
+            .replace("__CSV__", csv_out().name)
             .replace("__SURFACE__", SURFACE).replace("__INK2__", INK_2)
             .replace("__INK__", INK).replace("__GRID__", GRID))
     html = html.replace("__DATA__", json.dumps(data, separators=(",", ":")).replace("</", "<\\/"))
     html = html.replace("__PLOTLY__", plotly_tag)
+    eng = SYS_ENGINE_JS.replace("__SYS_DEFAULTS__", json.dumps(bts.SYSTEM_DEFAULTS if bts else {}))
+    html = html.replace("/*__SYS_ENGINE__*/", eng)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    HTML_OUT.write_text(html, encoding="utf-8")
+    html_out().write_text(html, encoding="utf-8")
 
     if os.environ.get("BACKTEST_OUTPUT_DIR"):
         st = latest_status(win, rules)
         now = " + ".join(SLOT_LABEL[s].upper() for s, *_ in SLOTS if st[s]["fires"]) or "no signal"
         counts = ", ".join(f"{SLOT_LABEL[s]} ({rules[s]['name']}) {int(win[SLOT_COL[s]].sum())}"
                            for s, *_ in SLOTS if rules[s]["conds"])
-        (OUT_DIR / "scanner.json").write_text(json.dumps({
-            "title": f"{TICKER} Multi-Timeframe Buy/Sell Signals - Backtest",
-            "order": SCANNER_ORDER,
-            "page": HTML_OUT.name,
-            "subtitle": f"{start:%b %d, %Y} to {end:%b %d, %Y} · signal days: {counts or 'no rules'} · latest close: {now}",
-        }, indent=2), encoding="utf-8")
+        watch = [w["ticker"] for w in load_watchlist()]
+        # tickers.json: which watchlist pages were built this run (the page's ticker menu reads it)
+        idx_file = OUT_DIR / "tickers.json"
+        try:
+            built = json.loads(idx_file.read_text(encoding="utf-8")) if idx_file.exists() else []
+        except Exception:
+            built = []
+        built = [b for b in built if b.get("ticker") != TICKER] + [{
+            "ticker": TICKER, "page": html_out().name, "asof": f"{end:%Y-%m-%d}", "latest": now,
+            "system": "holding" if SYSTEM["open"] else ("flat" if SYSTEM["start"] is not None else "n/a")}]
+        idx_file.write_text(json.dumps(built, indent=2), encoding="utf-8")
+        # The dashboard card opens on the first watchlist ticker (or the first one that built).
+        manifest = OUT_DIR / "scanner.json"
+        if TICKER == watch[0] or not manifest.exists():
+            page = html_out().name
+            if HTML_NAME.replace("{ticker}", "") != HTML_NAME and page != "index.html":
+                (OUT_DIR / "index.html").write_text(html, encoding="utf-8")
+                page = "index.html"
+            names = " · ".join(watch) if len(watch) > 1 else TICKER
+            manifest.write_text(json.dumps({
+                "title": f"Multi-Timeframe Buy/Sell Signals - Backtest ({names})",
+                "order": SCANNER_ORDER,
+                "page": page,
+                "subtitle": f"{TICKER}: {start:%b %d, %Y} to {end:%b %d, %Y} · signal days: {counts or 'no rules'} · "
+                            f"latest close: {now}" + (" · pick another ticker at the top of the scanner" if len(watch) > 1 else ""),
+            }, indent=2), encoding="utf-8")
+
+
+def _load_engine_js():
+    p = _here("sys_engine.js")
+    if p.exists():
+        return p.read_text(encoding="utf-8").replace("if (typeof module !== 'undefined') module.exports = {sysRun};", "")
+    print("Note: sys_engine.js not found next to the script; system settings won't be editable on the page.")
+    return "const SYS_DEFAULTS = __SYS_DEFAULTS__;"
+
+
+SYS_ENGINE_JS = _load_engine_js()
 
 
 PAGE_TEMPLATE = r"""<!doctype html>
@@ -1363,8 +1438,17 @@ __PLOTLY__
   .warn { border-left:3px solid #c98a00; background:#fdf6e3; padding:8px 12px; border-radius:4px; font-size:13px; margin:6px 0; line-height:1.5; }
   .tabname { display:block; font-size:11px; font-weight:500; opacity:.85; max-width:190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .diff { color:#8a5a00; font-weight:600; } .same { color:#0b5a24; font-weight:600; }
+  .tickrow { margin:-4px 0 10px; } #tickerSel { font-size:15px; font-weight:600; padding:3px 6px; }
+  .sysgrid { display:grid; grid-template-columns:repeat(auto-fill, minmax(250px, 1fr)); gap:4px 18px; }
+  .sysgrid h3 { grid-column:1 / -1; font-size:13px; margin:8px 0 0; color:__INK2__; font-weight:600; }
+  .sysf { display:flex; align-items:center; gap:6px; font-size:13px; min-height:30px; }
+  .sysf .lab { flex:1; } .sysf input[type=number] { width:64px; padding:3px 4px; }
+  .sysf .dflt { color:#9a9993; font-size:12px; width:34px; text-align:right; }
+  .sysf.chg .lab { font-weight:700; color:#8a5a00; } .sysf.bad input { outline:2px solid #c0392b; }
 </style></head><body><div class="wrap">
 <h1>__TICKER__ multi-timeframe buy &amp; sell signals: backtest</h1>
+<div class="row tickrow"><label class="ctl">Ticker <select id="tickerSel"></select></label>
+  <span class="hint" id="tickerHint"></span></div>
 <div class="sub">Data __PERIOD__ · every trading day replayed after the close with the notebook's indicators on the Daily,
 Weekly (week-to-date) and Monthly (month-to-date) timeframes. Two <b>buy rules</b> (conditions followed by the highest forward
 returns) and two <b>sell rules</b> (followed by the lowest). Colors show the forward return after a day:
@@ -1432,6 +1516,20 @@ Forward horizons are in trading days (about 21 per month). Everything below foll
   <div class="note">"Edge" = the rule's average forward return minus the average of all days in the range. A buy rule wants a
   positive edge, a sell rule a negative one. Streaks = separate runs of consecutive signal days; consecutive days overlap in
   their forward windows, so streaks are the more honest count.</div>
+</div>
+
+<div class="card" id="sysSetCard"><h2>Bottom/Top system settings (1H / 4H) <span class="pill" id="sysSetPill"></span></h2>
+  <div class="note" style="margin-top:0">The paper trader's rules (<code>trader.py</code>), replayed on this ticker's hourly candles. Change a
+  number and the chart markers, the system trades table and the "Bottom/Top system" filters update right away. Gray numbers are
+  <code>trader.py</code>'s settings. <b>Export rules</b> (in the rule editor below) saves these settings into
+  <code>mtf_signal_rules___TICKER__.json</code>, so the emails and the next builds use them too. Your Alpaca
+  <code>trader.py</code> itself is not changed.</div>
+  <div id="sysSet"></div>
+  <div class="row" style="margin-top:8px">
+    <button class="sm" id="sysToFile">Back to the saved settings</button>
+    <button class="sm" id="sysToDefault">Back to trader.py settings</button>
+    <span class="hint" id="sysSetMsg"></span>
+  </div>
 </div>
 
 <div class="card"><h2>Price with buy and sell signals</h2>
@@ -1516,6 +1614,7 @@ Forward horizons are in trading days (about 21 per month). Everything below foll
 
 <script>
 const D = __DATA__;
+/*__SYS_ENGINE__*/
 const N = D.dates.length, F = D.feats;
 const SURF = '__SURFACE__', INK = '__INK__', INK2 = '__INK2__', GRIDC = '__GRID__';
 const $ = id => document.getElementById(id);
@@ -1659,7 +1758,7 @@ function sget(k) { try { return STORE ? JSON.parse(STORE.getItem(k)) : null; } c
 function sset(k, v) { try { if (!STORE) return false; STORE.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
 let library = sget(KEY_LIB) || [];
 function autosave() {
-  sset(KEY_CUR, {rules: Object.fromEntries(SLOTS.map(s => [s.id, toPy(s.id)])),
+  sset(KEY_CUR, {rules: Object.fromEntries(SLOTS.map(s => [s.id, toPy(s.id)])), system: SYSP,
     names: Object.fromEntries(SLOTS.map(s => [s.id, slotName(s.id)])), H, period: $('period').value,
     from: $('from').value, to: $('to').value, lastDate: D.dates[N - 1], side});
 }
@@ -2161,7 +2260,9 @@ function hits(M) {
 function alertSetup() {
   const rf = D.rulesFile, srcTxt = {auto: 'optimizer suggestion', settings: 'script settings', saved: 'rules file'};
   $('alertPill').textContent = rf.found ? `${rf.file}${rf.exported ? ' · exported ' + fmtDate(rf.exported.slice(0, 10)) : ''}` : 'no rules file';
-  $('alertFile').innerHTML = rf.found ? '' : `<div class="warn">No <code>${esc(rf.file)}</code> was found next to the script on the last
+  $('alertFile').innerHTML = rf.found ? (rf.copiedFrom ? `<div class="warn">${esc(D.ticker)} doesn't have its own rules file yet, so it is using
+    ${esc(rf.copiedFrom)}'s rules (<code>${esc(rf.file)}</code>), including the system settings. Change them below, then <b>Export rules</b>
+    and commit the file as <code>${esc(rf.own)}</code> to give ${esc(D.ticker)} its own.</div>` : '') : `<div class="warn">No <code>${esc(rf.file)}</code> was found next to the script on the last
     build, so the emails use the script settings or optimizer suggestions below. Export your rules from this page, name the file exactly
     <code>${esc(rf.file)}</code> and commit it in the same folder as <code>mtf_signal_scanner.py</code>.</div>`;
   $('alertSet').innerHTML = `<tr><th>Slot</th><th>Template</th><th>Source</th><th>Conditions</th><th>Latest close</th><th>Editor</th></tr>` +
@@ -2174,14 +2275,23 @@ function alertSetup() {
       return `<tr><td>${chip(s.id)} ${s.label}</td><td class="tname">${esc(D.rules[s.id].name)}</td>` +
         `<td class="hint">${srcTxt[D.rules[s.id].source]}</td><td class="wrapcell hint">${esc(descOf(ALERT[s.id]))}</td><td>${status}</td>` +
         `<td>${same ? '<span class="same">same</span>' : `<span class="diff">edited: ${esc(slotName(s.id))}</span> <button class="sm" data-reset="${s.id}">reset</button>`}</td></tr>`;
-    }).join('');
+    }).join('') + (SYS_HAS ? (() => {
+      const fileCh = sysChanged(SYS_FILE), same = !sysDiff(SYSP, SYS_FILE).length;
+      return `<tr><td><b>System</b></td><td class="tname">Bottom/Top settings</td><td class="hint">${rf.found ? 'rules file' : 'trader.py'}</td>` +
+        `<td class="wrapcell hint">${Object.keys(fileCh).length ? esc(Object.entries(fileCh).map(([k, v]) => `${k} = ${v}`).join(', ')) : 'trader.py settings'}</td>` +
+        `<td>${D.sysInfo.holding ? '<b>holding</b>' : 'flat'}</td>` +
+        `<td>${same ? '<span class="same">same</span>' : '<span class="diff">edited</span> <button class="sm" id="sysResetRow">reset</button>'}</td></tr>`; })() : '');
   $('alertSet').querySelectorAll('[data-reset]').forEach(b => b.onclick = () => resetSlot(b.dataset.reset));
-  const prev = sget(KEY_PREV), differs = prev && prev.rules && SLOTS.some(s => canon(prev.rules[s.id] || {}) !== canon(toPy(s.id)));
+  if ($('sysResetRow')) $('sysResetRow').onclick = () => { SYSP = Object.assign({}, SYS_FILE); applySystem(); render(); };
+  const prev = sget(KEY_PREV), differs = prev && prev.rules && (SLOTS.some(s => canon(prev.rules[s.id] || {}) !== canon(toPy(s.id))) ||
+    (prev.system && sysDiff(Object.assign({}, SYS_FILE, prev.system), SYSP).length > 0));
   $('draftRow').innerHTML = differs ? `<span class="hint">You had unsaved edits from an earlier visit (${SLOTS.map(s => `${s.label}: ${esc((prev.names || {})[s.id] || 'custom')}`).join(' · ')}).</span>
     <button class="sm" id="restoreDraft">Restore those edits</button> <button class="sm" id="dropDraft">Discard</button>` : '';
   if (differs) {
     $('restoreDraft').onclick = () => { SLOTS.forEach(s => { state[s.id] = fromPy(prev.rules[s.id] || {});
-      setSlotName(s.id, (prev.names || {})[s.id] || null); }); try { STORE && STORE.removeItem(KEY_PREV); } catch (e) {} render(); };
+      setSlotName(s.id, (prev.names || {})[s.id] || null); });
+      if (prev.system) { SYSP = Object.assign({}, SYS_FILE, prev.system); applySystem(); }
+      try { STORE && STORE.removeItem(KEY_PREV); } catch (e) {} render(); };
     $('dropDraft').onclick = () => { try { STORE && STORE.removeItem(KEY_PREV); } catch (e) {} render(); };
   }
 }
@@ -2224,6 +2334,107 @@ function hitsRules() {
 }
 
 // ---------- render ----------
+// ---------- Bottom/Top system: live engine + settings ----------
+const SYS_FIELDS = [
+  ['Indicators'], ['stoch_period', 'Stochastic lookback (%K)', 'int', 2, 100], ['stoch_smooth', 'Stochastic smoothing (%K, %D)', 'int', 1, 20],
+  ['rsi_period', '1H RSI period (divergence)', 'int', 2, 100], ['ema_period', '4H EMA period (trend exit)', 'int', 2, 200],
+  ['Levels'], ['oversold', '4H %K oversold (washout) at or below', 'num', 1, 99], ['overbought', '4H %K overbought (hot) at or above', 'num', 1, 99],
+  ['Bottom lane'], ['washout_min', 'Washout 4H candles before Support Held', 'int', 1, 50],
+  ['support_pct', 'Support Held: 1H low within % of swing low', 'num', 0.1, 20], ['close_top_pct', 'Support Held: close in top part of range, % up', 'num', 0, 100],
+  ['swing_sessions', 'Daily swing lows: sessions looked back', 'int', 5, 500], ['swing_wing', 'Swing low = lowest of ± sessions', 'int', 1, 20],
+  ['Top lane'], ['div_hot_min', 'Hot 4H candles before Extended Divergence', 'int', 1, 50],
+  ['div_rsi_points', 'Divergence: 1H RSI points below prior high', 'num', 0, 50], ['cross_hot_min', 'Hot 4H candles needed for Extended Cross', 'int', 1, 100],
+  ['Both lanes'], ['post_cross_window', '4H candles after a cross a failure can fire', 'int', 1, 50],
+  ['Entries'], ['entry_support', 'Enter on Support Held', 'bool'], ['entry_cross', 'Enter on Stochastic Cross', 'bool'],
+  ['Exits'], ['exit_failed', 'Failed (early stop)', 'bool'], ['exit_divergence', 'Top Extended Divergence', 'bool'],
+  ['exit_top_cross', 'Top Extended Cross', 'bool'], ['exit_stoch_down', '4H Stochastic Cross Down (armed when overbought)', 'bool'],
+  ['exit_ema', '4H closes below the EMA', 'bool'], ['ema_closes', 'EMA exit: consecutive 4H closes below', 'int', 1, 20],
+];
+const SYS_HAS = !!(D.sysData && typeof sysRun === 'function');
+const SYS_FILE = Object.assign({}, typeof SYS_DEFAULTS !== 'undefined' ? SYS_DEFAULTS : {}, D.sysParams || {});
+let SYSP = Object.assign({}, SYS_FILE);
+const sysDiff = (a, b) => Object.keys(SYS_FILE).filter(k => a[k] !== b[k]);
+function sysChanged(p) { return typeof SYS_DEFAULTS === 'undefined' ? {} : Object.fromEntries(Object.keys(SYS_DEFAULTS).filter(k => p[k] !== SYS_DEFAULTS[k]).map(k => [k, p[k]])); }
+function applySystem() {
+  D.sysInfo = D.sysInfo || {};
+  if (!SYS_HAS) { D.sys = []; D.sysTrades = []; return; }
+  const r = sysRun(D.sysData, SYSP);
+  D.sys = r.signals.map(s => ({d: s.time.slice(0, 10), t: s.time.slice(11) + ' CT', lane: s.lane, name: s.name,
+    p: Math.round(s.price * 100) / 100, ep: s.episode, det: s.detail}));
+  const posOf = d => { let lo = 0, hi = N; while (lo < hi) { const m = (lo + hi) >> 1; if (D.dates[m] < d) lo = m + 1; else hi = m; } return lo; };
+  const r2 = x => Math.round(x * 100) / 100;
+  D.sysTrades = r.trades.map(t => ({ed: t.entryTime.slice(0, 10), et: t.entryTime.slice(11), sig: t.entrySignal, ep: r2(t.entryPrice),
+    xd: t.exitTime.slice(0, 10), xt: t.exitTime.slice(11), why: t.exitReason, xp: r2(t.exitPrice),
+    pct: r2(100 * (t.exitPrice / t.entryPrice - 1)), days: posOf(t.exitTime.slice(0, 10)) - posOf(t.entryTime.slice(0, 10)),
+    peak: t.peak ? r2(t.peak) : null, give: r2(t.peak ? 100 * (t.exitPrice / t.peak - 1) : 0), epi: t.episode, open: false}));
+  if (r.position) {
+    const p = r.position, lc = D.close[N - 1];
+    D.sysTrades.push({ed: p.entryTime.slice(0, 10), et: p.entryTime.slice(11), sig: p.signal, ep: r2(p.entryPrice),
+      xd: D.dates[N - 1], xt: '', why: 'still open (last close)', xp: r2(lc), pct: r2(100 * (lc / p.entryPrice - 1)),
+      days: N - 1 - posOf(p.entryTime.slice(0, 10)), peak: p.peak ? r2(p.peak) : null,
+      give: r2(p.peak ? 100 * (lc / p.peak - 1) : 0), epi: p.episode, open: true});
+  }
+  D.sysInfo = Object.assign({}, D.sysInfo, {start: r.start, trades: r.trades.length, holding: !!r.position});
+  // "Bottom/Top system" yes/no filters: fired on that day / holding at the close (blank before the system can run)
+  const cols = {}; (D.sysEvents || []).forEach(([f]) => cols[f] = new Array(N).fill(null)); cols.Sys_Holding = new Array(N).fill(null);
+  if (r.start) {
+    const i0 = posOf(r.start);
+    Object.values(cols).forEach(a => { for (let i = i0; i < N; i++) a[i] = 0; });
+    const at = {}; D.dates.forEach((d, i) => at[d] = i);
+    const byDay = {};
+    r.signals.forEach(sg => {
+      const i = at[sg.time.slice(0, 10)];
+      if (i !== undefined) D.sysEvents.forEach(([f, lane, pre]) => { if (sg.lane === lane && sg.name.startsWith(pre)) cols[f][i] = 1; });
+      if (sg.lane === 'Paper') byDay[sg.time.slice(0, 10)] = sg.name === 'Position Opened';
+    });
+    let st = false;
+    for (let i = i0; i < N; i++) { if (byDay[D.dates[i]] !== undefined) st = byDay[D.dates[i]]; cols.Sys_Holding[i] = st ? 1 : 0; }
+  }
+  Object.entries(cols).forEach(([f, a]) => { if (F['S_' + f]) F['S_' + f] = a; });
+}
+function drawSysSet() {
+  if (!SYS_HAS) { $('sysSet').innerHTML = `<div class="note">${D.sysInfo && D.sysInfo.error ? 'System unavailable this run: ' + esc(D.sysInfo.error) : 'No hourly data for the system on this build.'}</div>`; return; }
+  $('sysSet').innerHTML = '<div class="sysgrid">' + SYS_FIELDS.map(f => {
+    if (f.length === 1) return `<h3>${f[0]}</h3>`;
+    const [k, lab, typ, lo, hi] = f, dv = typeof SYS_DEFAULTS !== 'undefined' ? SYS_DEFAULTS[k] : '';
+    const inp = typ === 'bool' ? `<input type="checkbox" data-sys="${k}">`
+      : `<input type="number" data-sys="${k}" step="${typ === 'int' ? 1 : 0.5}" min="${lo}" max="${hi}">`;
+    return `<label class="sysf" data-f="${k}">${inp}<span class="lab">${esc(lab)}</span><span class="dflt">${typ === 'bool' ? (dv ? 'on' : 'off') : dv}</span></label>`;
+  }).join('') + '</div>';
+  $('sysSet').querySelectorAll('[data-sys]').forEach(el => {
+    const k = el.dataset.sys, f = SYS_FIELDS.find(x => x[0] === k);
+    let t = null;
+    const onEdit = () => {
+      const lab = el.closest('.sysf');
+      if (f[2] === 'bool') SYSP[k] = el.checked;
+      else {
+        const v = f[2] === 'int' ? parseInt(el.value, 10) : parseFloat(el.value);
+        const okv = Number.isFinite(v) && v >= f[3] && v <= f[4] && (f[2] !== 'int' || String(v) === String(+el.value)) &&
+          (k !== 'oversold' || v < SYSP.overbought) && (k !== 'overbought' || v > SYSP.oversold);
+        lab.classList.toggle('bad', !okv);
+        if (!okv) { $('sysSetMsg').textContent = `${f[1]}: enter ${f[2] === 'int' ? 'a whole number' : 'a number'} from ${f[3]} to ${f[4]}` +
+          (k === 'oversold' || k === 'overbought' ? ' (oversold must stay below overbought)' : '') + '.'; return; }
+        SYSP[k] = v;
+      }
+      clearTimeout(t); t = setTimeout(() => { applySystem(); render(); }, 200);
+    };
+    el.addEventListener(f[2] === 'bool' ? 'change' : 'input', onEdit);
+  });
+  fillSysSet();
+}
+function fillSysSet() {
+  if (!SYS_HAS) { $('sysSetPill').textContent = 'n/a'; return; }
+  $('sysSet').querySelectorAll('[data-sys]').forEach(el => {
+    const k = el.dataset.sys, lab = el.closest('.sysf');
+    if (document.activeElement !== el) { if (el.type === 'checkbox') el.checked = !!SYSP[k]; else el.value = SYSP[k]; }
+    lab.classList.toggle('chg', typeof SYS_DEFAULTS !== 'undefined' && SYSP[k] !== SYS_DEFAULTS[k]);
+  });
+  const nDef = Object.keys(sysChanged(SYSP)).length, nFile = sysDiff(SYSP, SYS_FILE).length;
+  $('sysSetPill').textContent = (nDef ? `${nDef} change${nDef > 1 ? 's' : ''} from trader.py` : 'trader.py settings') +
+    (nFile ? ' · not saved yet' : ' · same as saved file');
+  if (!$('sysSet').querySelector('.bad')) $('sysSetMsg').textContent = nFile ? 'Export rules to keep these settings for the emails and future builds.' : '';
+}
+
 function sysTripRow() {
   const T = sysTradesInRange(), C = T.filter(t => !t.open), open = T.find(t => t.open);
   if (!(D.sysTrades || []).length) return '';
@@ -2299,7 +2510,7 @@ function sysCsv() {
 function render() {
   const M = Object.fromEntries(SLOTS.map(s => [s.id, mask(s.id)]));
   const ST = Object.fromEntries(SLOTS.map(s => [s.id, statsOf(M[s.id], H)]));
-  drawTabs(); alertSetup(); fillGrid(); results(ST); today(M); chart(ST, M); sysTrades(); trips(M); heat(); sugg(); hitControls(); hits(M);
+  drawTabs(); alertSetup(); fillGrid(); fillSysSet(); results(ST); today(M); chart(ST, M); sysTrades(); trips(M); heat(); sugg(); hitControls(); hits(M);
   autosave();
 }
 function postHeight() {
@@ -2315,12 +2526,28 @@ function postHeight() {
   const pairOpts = PAIRS.map(p => `<option value="${p.id}">${p.label}</option>`).join('');
   $('tripPair').innerHTML = $('chartPair').innerHTML = pairOpts;
   $('sysCsvBtn').addEventListener('click', sysCsv);
+  // ticker menu: watchlist tickers; on GitHub Pages, tickers.json says which pages built this run
+  const tl = (D.tickers && D.tickers.length ? D.tickers : [D.ticker]).slice();
+  if (!tl.includes(D.ticker)) tl.unshift(D.ticker);
+  const pageOf = t => (D.pagePattern || 'mtf_signal_report_{ticker}.html').replace('{ticker}', t);
+  const drawTick = info => {
+    $('tickerSel').innerHTML = tl.map(t => { const b = info && info.find(x => x.ticker === t), miss = info && !b;
+      return `<option value="${esc(t)}"${t === D.ticker ? ' selected' : ''}${miss ? ' disabled' : ''}>${esc(t)}${miss ? ' (not built)' : b && b.latest && b.latest !== 'no signal' ? ' · ' + esc(b.latest) : ''}</option>`; }).join('');
+  };
+  drawTick(null);
+  $('tickerHint').innerHTML = `To add or remove a ticker, edit <code>${esc(D.watchFile || 'scanner_tickers.csv')}</code> on GitHub (its page appears after the next run, a few minutes).`;
+  try { fetch('tickers.json', {cache: 'no-store'}).then(r => r.ok ? r.json() : null).then(j => { if (Array.isArray(j)) drawTick(j); }).catch(() => {}); } catch (e) {}
+  $('tickerSel').onchange = () => { const t = $('tickerSel').value; if (t && t !== D.ticker) location.href = encodeURIComponent(pageOf(t)); };
+  applySystem(); drawSysSet();
+  $('sysToFile').onclick = () => { SYSP = Object.assign({}, SYS_FILE); $('sysSet').querySelectorAll('.bad').forEach(x => x.classList.remove('bad')); applySystem(); render(); };
+  $('sysToDefault').onclick = () => { SYSP = Object.assign({}, SYS_DEFAULTS); $('sysSet').querySelectorAll('.bad').forEach(x => x.classList.remove('bad')); applySystem(); render(); };
 
   // Restore view settings from the last visit, but not its rules: if they differed from the
   // email rules, keep them aside so "Restore those edits" can bring them back.
   const saved = sget(KEY_CUR);
   if (saved && saved.rules) {
-    if (SLOTS.some(s => canon(saved.rules[s.id] || {}) !== canon(toPy(s.id)))) sset(KEY_PREV, {rules: saved.rules, names: saved.names || {}});
+    if (SLOTS.some(s => canon(saved.rules[s.id] || {}) !== canon(toPy(s.id))) || (saved.system && sysDiff(Object.assign({}, SYS_FILE, saved.system), SYS_FILE).length))
+      sset(KEY_PREV, {rules: saved.rules, names: saved.names || {}, system: saved.system || null});
     if (saved.H && D.fwdDays.map(String).includes(String(saved.H))) H = String(saved.H);
     if (saved.period && [...$('period').options].some(o => o.value === saved.period)) $('period').value = saved.period;
     if (saved.period === 'custom') {
@@ -2372,9 +2599,9 @@ function postHeight() {
   $('exportBtn').onclick = () => {
     download(`mtf_signal_rules_${D.ticker}.json`, JSON.stringify({ticker: D.ticker, saved: new Date().toISOString(), horizon: Number(H),
       rules: Object.fromEntries(SLOTS.map(s => [s.id, toPy(s.id)])),
-      names: Object.fromEntries(SLOTS.map(s => [s.id, slotName(s.id)])), library}, null, 2));
-    note(`<span class="ok-msg">Downloaded mtf_signal_rules_${esc(D.ticker)}.json.</span> Put it next to mtf_signal_scanner.py and the next run
-      uses these four rules for alerts and as the report's starting rules (an empty slot = no alerts for it).`);
+      names: Object.fromEntries(SLOTS.map(s => [s.id, slotName(s.id)])), system: SYS_HAS ? SYSP : (D.sysParams || {}), library}, null, 2));
+    note(`<span class="ok-msg">Downloaded mtf_signal_rules_${esc(D.ticker)}.json.</span> Upload it to the repo next to mtf_signal_scanner.py and the
+      next run uses these four rules and the system settings for ${esc(D.ticker)}'s alerts and page (an empty slot = no alerts for it).`);
   };
   $('importBtn').onclick = () => $('importFile').click();
   $('importFile').onchange = async () => {
@@ -2384,6 +2611,7 @@ function postHeight() {
       (o.library || []).forEach(r => { if (!library.some(x => x.name === r.name && x.kind === r.kind)) library.push(r); });
       SLOTS.forEach(s => { if (o.rules && o.rules[s.id]) { state[s.id] = fromPy(o.rules[s.id]);
         setSlotName(s.id, (o.names || {})[s.id] || libraryName(toPy(s.id), kindOf(s.id), o.library || library)); } });
+      if (o.system && SYS_HAS) { SYSP = Object.assign({}, SYS_DEFAULTS, o.system); applySystem(); }
       sset(KEY_LIB, library); drawLib(); render();
       note(`<span class="ok-msg">Imported ${esc(f.name)}.</span>`);
     } catch (e) { note(`Couldn't read ${esc(f.name)}: ${esc(e.message)}`); }
@@ -2414,7 +2642,12 @@ def main():
     ap.add_argument("--ticker", help=f"symbol to scan (default {TICKER}, or the SIGNAL_TICKER env variable)")
     ap.add_argument("--alert", action="store_true", help="check the latest close and email alerts for any rule that fires (no report)")
     ap.add_argument("--force", action="store_true", help="with --alert: send even if the latest bar isn't from today")
+    ap.add_argument("--list-tickers", action="store_true", help="print the watchlist (ticker and yes/no email alerts) and exit")
     args = ap.parse_args()
+    if args.list_tickers:
+        for w in load_watchlist():
+            print(w["ticker"], "yes" if w["alerts"] else "no")
+        return
     if args.ticker:
         TICKER = args.ticker.strip().upper()
 
@@ -2436,13 +2669,13 @@ def main():
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     cols = ["Close", *[f"Fwd_{n}D%" for n in FORWARD_DAYS], *[SLOT_COL[s] for s, *_ in SLOTS], "Period", *ALL_KEYS]
-    win[cols].round(4).to_csv(CSV_OUT, index_label="Date")
+    win[cols].round(4).to_csv(csv_out(), index_label="Date")
     build_report(win, opt_start, split_date, suggest, rules)
     st = latest_status(win, rules)
     for slot, lab, *_ in SLOTS:
         print(f"Latest close {win.index[-1]:%Y-%m-%d}: {lab.upper()} [{rules[slot]['name']}] "
               f"{'FIRES' if st[slot]['fires'] else 'no signal'} ({rules[slot]['source']}: {rules[slot]['text']})")
-    print(f"Report: {HTML_OUT}\nCSV:    {CSV_OUT}")
+    print(f"Report: {html_out()}\nCSV:    {csv_out()}")
 
 
 if __name__ == "__main__":

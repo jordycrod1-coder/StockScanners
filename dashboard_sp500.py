@@ -3211,6 +3211,24 @@ except Exception as e:
 generate_top10_per_sector_notebook_card()
 generate_sector_5day_leader_cards()
 
+# --- Relative Volume Leaders card (interactive, top of the Sector Leaders section) ---
+# Which S&P 500 members are trading unusual volume (Daily / week-to-date / month-to-date)
+# and which way it pushed price. Uses the constituent prices above; see rvol_leaders.py.
+_rvol_html = ""
+try:
+    import rvol_leaders
+    _scan_dir = os.path.join(OUTPUT_DIR, "scanners", "mtf-signals-backtest")
+    _scan_pages = ([f[:-5] for f in os.listdir(_scan_dir) if f.endswith(".html") and f != "index.html"]
+                   if os.path.isdir(_scan_dir) else [])
+    _rv_rows, _rv_info = rvol_leaders.compute(
+        close_wide, high_wide, low_wide, volume_wide, _sector_map, _name_map, DATA_AS_OF,
+        mark_fn=lambda t: ticker_marks.mark_prefix(t, MANUAL_MARKS, FUNDAMENTALS),
+        scanner_tickers=_scan_pages)
+    _rvol_html = rvol_leaders.card_html(_rv_rows, _rv_info, [name for _, name in sector_grid_order])
+except Exception as e:
+    # An extra view: never let it stop the dashboard from publishing.
+    print(f"Relative Volume Leaders card unavailable this run: {e}")
+
 
 # ============================================================
 # BUILD STATIC HTML PAGE FOR GITHUB PAGES
@@ -3267,14 +3285,14 @@ print(f"Found {len(_scanner_sections)} scanner section(s)")
 
 # Cards that go below the Scanners section (Top 10 per sector + sector leaders)
 _bottom_html = ""
-if BOTTOM_IMAGES:
+if BOTTOM_IMAGES or _rvol_html:
     _bottom_html = ('  <h1 class="section-title">Sector Leaders</h1>\n'
                     '  <p class="legend-note">Marks: <b>◆ (or your own symbol)</b> = your marks from '
                     '<code>marks.csv</code> · <b>★</b> = passes all fundamentals rules from SEC filings, '
                     'trailing 12 months: revenue growing, net income &gt; 0, free cash flow &gt; 0, '
                     'debt &lt; 2× equity (banks/financials: revenue and net income only) · '
                     '<b>News</b> = a headline from the days of the move; it may not be the cause.</p>\n'
-                    ) + "\n".join(
+                    ) + _rvol_html + "\n".join(
         f"""    <section class="card">
       <h2>{_title}</h2>
       <img src="{_filename}" alt="{_title}" loading="lazy">
